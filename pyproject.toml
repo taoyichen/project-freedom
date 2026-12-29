@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "project-freedom"
+version = "1.0.0"
+description = "Stop AI coding agents from forgetting your words, vomiting unwanted code, or hiding behind jargon — 60-second zero-dependency conversation harness."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+project-freedom = "project_freedom.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["project_freedom*"]

@@ -25,7 +25,7 @@ DESTRUCTIVE_FILE_CMD_RE = re.compile(
 )
 
 
-def resolve_state_dir(payload: dict[str, Any] | None = None, fallback_dir: Path | None = None) -> Path:
+def resolve_state_dir(payload: dict[str, Any] | None = None, fallback_dir: Path | str | None = None) -> Path:
     """Resolve state directory consistently across both CLI calls and lifecycle hooks."""
     env_dir = os.environ.get("PROJECT_FREEDOM_STATE_DIR", "").strip()
     if env_dir:
@@ -34,7 +34,7 @@ def resolve_state_dir(payload: dict[str, Any] | None = None, fallback_dir: Path 
         return p
 
     if fallback_dir is not None:
-        p = fallback_dir.expanduser().resolve()
+        p = Path(fallback_dir).expanduser().resolve()
         p.mkdir(parents=True, exist_ok=True)
         return p
 
@@ -157,14 +157,17 @@ def format_associative_block(recalls: list[dict[str, Any]]) -> str:
 
 
 def record_and_recall_turn(
-    user_text: str,
+    user_text: str | None = None,
     session_id: str = "default",
     workspace: str = "workspace",
-    state_dir: Path | None = None,
-    memory_db_path: Path | None = None,
+    state_dir: Path | str | None = None,
+    memory_db_path: Path | str | None = None,
     skip_recent_turns: int = 2,
     max_results: int = 4,
     token_budget: int = 420,
+    *,
+    prompt: str | None = None,
+    source: str | None = None,
 ) -> dict[str, Any]:
     """In-process turn handler for self-hosted harnesses (e.g. Open WebUI Filter.inlet) & hooks.
 
@@ -172,7 +175,9 @@ def record_and_recall_turn(
     appends `user_text` idempotently to both `user_verbatim_log.jsonl` and `memory.db`,
     and returns recalls + formatted system block (`<= token_budget`).
     """
-    cleaned = (user_text or "").strip()
+    raw_input = user_text if user_text is not None else prompt
+    cleaned = (raw_input or "").strip()
+    eff_workspace = source or workspace
     eff_state_dir = resolve_state_dir(None, state_dir)
     log_path = eff_state_dir / "user_verbatim_log.jsonl"
     existing = read_verbatim_entries(log_path)
@@ -184,14 +189,14 @@ def record_and_recall_turn(
             "turn": next_turn,
             "ts_utc": datetime.now(timezone.utc).isoformat(),
             "session_id": session_id,
-            "workspace": workspace,
+            "workspace": eff_workspace,
             "text": cleaned,
         }
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
         existing.append(entry)
 
-    db_path = memory_db_path or resolve_memory_db_path(eff_state_dir)
+    db_path = Path(memory_db_path) if memory_db_path is not None else resolve_memory_db_path(eff_state_dir)
     recalls: list[dict[str, Any]] = []
     episode_id: int | None = None
     try:
@@ -207,18 +212,22 @@ def record_and_recall_turn(
             episode_id = store.record_human_episode(
                 text=cleaned,
                 session_id=session_id,
-                workspace=workspace,
+                workspace=eff_workspace,
                 turn_num=next_turn,
                 kind="user",
             )
     except Exception:
         recalls = []
 
+    formatted = format_associative_block(recalls)
+    cue_text = f"<associative_memory_cue>\n{formatted.strip()}\n</associative_memory_cue>" if formatted.strip() else ""
     return {
         "episode_id": episode_id,
         "turn": next_turn,
         "recalls": recalls,
-        "formatted_block": format_associative_block(recalls),
+        "formatted_block": formatted,
+        "cue_text": cue_text,
+        "memory_db_path": str(db_path),
         "existing_entries": existing,
     }
 

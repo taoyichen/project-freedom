@@ -132,8 +132,9 @@ SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
 TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{2,30}")
 
 
-def resolve_memory_db_path(state_dir: Path) -> Path:
+def resolve_memory_db_path(state_dir: Path | str) -> Path:
     """Resolve SQLite memory DB path."""
+    state_dir = Path(state_dir)
     explicit = os.environ.get("PROJECT_FREEDOM_MEMORY_DB", "").strip()
     if explicit:
         p = Path(explicit).expanduser().resolve()
@@ -141,10 +142,12 @@ def resolve_memory_db_path(state_dir: Path) -> Path:
         return p
 
     state_str = str(state_dir.resolve())
+    is_repo_agents_state = state_dir.name == "state" and state_dir.parent.name == ".agents"
     if (
         os.environ.get("PROJECT_FREEDOM_STATE_DIR", "").strip()
         or state_str.startswith("/tmp/")
         or "/var/folders/" in state_str
+        or not is_repo_agents_state
     ):
         state_dir.mkdir(parents=True, exist_ok=True)
         return state_dir / "memory.db"

@@ -1,19 +1,17 @@
 #!/usr/bin/env python3
-"""Core zero-dependency hook engine for Project Freedom."""
+"""Core zero-dependency hook engine for Project Freedom v2 (High Mobility + Human Associative Memory)."""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 from typing import Any
 
-DEFAULT_BLOCKED_SPEC_DUMPS: tuple[str, ...] = (
-    "implementation_plan.md",
-    "learning_proposal.md",
-)
+from project_freedom.memory import AssociativeMemoryStore, resolve_memory_db_path
 
 REPO_MUTATING_CMD_RE = re.compile(
     r"\b("
@@ -50,6 +48,26 @@ def resolve_state_dir(payload: dict[str, Any] | None = None, fallback_dir: Path 
     p = (Path.cwd() / ".agents" / "state").resolve()
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def infer_session_and_workspace(payload: dict[str, Any], state_dir: Path) -> tuple[str, str]:
+    conv_id = str(payload.get("conversationId") or payload.get("sessionId") or "").strip()
+    if not conv_id:
+        artifact_dir = str(payload.get("artifactDirectoryPath") or "").strip()
+        if artifact_dir:
+            conv_id = Path(artifact_dir).name
+    if not conv_id:
+        digest = hashlib.sha1(str(state_dir.resolve()).encode("utf-8")).hexdigest()[:12]
+        conv_id = f"sess-{digest}"
+
+    cwd = str(payload.get("cwd") or "").strip()
+    if cwd:
+        workspace = Path(cwd).resolve().name or "workspace"
+    elif state_dir.parent.name == ".agents":
+        workspace = state_dir.parent.parent.resolve().name or "workspace"
+    else:
+        workspace = state_dir.resolve().name or "workspace"
+    return conv_id, workspace
 
 
 def load_json_file(path: Path, default: dict[str, Any]) -> dict[str, Any]:
@@ -109,34 +127,92 @@ def is_scratch_or_safe_path(target_file: str, state_dir: Path, agents_dir: Path 
     return False
 
 
-def handle_pre_invocation(payload: dict[str, Any], state_dir: Path) -> dict[str, Any]:
-    """Record verbatim user words and emit a compact recency-slot attention anchor once per turn."""
+def format_associative_block(recalls: list[dict[str, Any]]) -> str:
+    if not recalls:
+        return ""
+    # Present selected recalls chronologically (oldest -> newest) so newer course-corrections
+    # (`LATEST-PIVOT`) always appear last in peak recency and override earlier overturned ideas!
+    ordered = sorted(recalls, key=lambda r: (float(r.get("ts_epoch", 0.0)), int(r["episode_id"])))
+    lines = [
+        "Associative human memory recalls (chronological oldest -> newest; newer pivots override older plans; unspool full context with `freedom_cli.py recall --episode <ID>`):"
+    ]
+    for item in ordered:
+        ep_id = item["episode_id"]
+        tag = "VIVID" if item["strength"] == "vivid" else "FAINT"
+        pivot_flag = " · LATEST-PIVOT" if item.get("is_pivot") else ""
+        roadmap_flag = " · ROADMAP" if item.get("is_roadmap") else ""
+        intent_flag = " · OPEN-INTENTION" if item.get("has_intention") else ""
+        assoc = item.get("matched_associations") or []
+        assoc_note = (
+            f" · via {', '.join(assoc[:3])}"
+            if assoc and not item.get("matched_direct")
+            else ""
+        )
+        lines.append(
+            f'- [Episode #{ep_id} · {tag}{pivot_flag}{roadmap_flag}{intent_flag} · '
+            f'{item["workspace"]} · {item["age"]}{assoc_note}] '
+            f'"{item["excerpt"]}"'
+        )
+    return "\n".join(lines) + "\n"
+
+
+def handle_pre_invocation(
+    payload: dict[str, Any],
+    state_dir: Path,
+    memory_db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Record verbatim human words, run ACT-R associative recall, and emit a compact recency anchor."""
     invocation_num = payload.get("invocationNum", 0)
     if invocation_num != 0:
         return {}
 
     log_path = state_dir / "user_verbatim_log.jsonl"
-    mode_data = load_json_file(state_dir / "harness_mode.json", {"mode": "dialogue"})
+    brake_data = load_json_file(state_dir / "harness_brake.json", {"brake": False})
     anchors_data = load_json_file(
         state_dir / "user_anchors.json",
         {"open_threads": [], "protected_patterns": [], "protected_command_regexes": []},
     )
 
+    session_id, workspace = infer_session_and_workspace(payload, state_dir)
     last_user_input = (payload.get("lastUserInput") or "").strip()
     existing = read_verbatim_entries(log_path)
 
+    next_turn = max((int(e.get("turn", 0)) for e in existing), default=0)
     if last_user_input and (not existing or existing[-1].get("text") != last_user_input):
-        next_turn = max((int(e.get("turn", 0)) for e in existing), default=0) + 1
+        next_turn += 1
         entry = {
             "turn": next_turn,
             "ts_utc": datetime.now(timezone.utc).isoformat(),
+            "session_id": session_id,
+            "workspace": workspace,
             "text": last_user_input,
         }
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
         existing.append(entry)
 
-    mode = mode_data.get("mode", "dialogue")
+    db_path = memory_db_path or resolve_memory_db_path(state_dir)
+    recalls: list[dict[str, Any]] = []
+    try:
+        store = AssociativeMemoryStore(db_path)
+        if last_user_input:
+            # Query associative long-term memory BEFORE recording the current turn so current turn doesn't self-match
+            recalls = store.recall_associative(
+                query_text=last_user_input,
+                current_session_id=session_id,
+                skip_recent_turns=2,
+            )
+            store.record_human_episode(
+                text=last_user_input,
+                session_id=session_id,
+                workspace=workspace,
+                turn_num=next_turn,
+                kind="user",
+            )
+    except Exception:
+        recalls = []
+
+    mobility_label = "brake=ON (writes paused)" if brake_data.get("brake") else "UNCHAINED (free mobility)"
     open_threads = anchors_data.get("open_threads") or []
     recent_entries = existing[-2:] if len(existing) >= 2 else existing
 
@@ -148,20 +224,23 @@ def handle_pre_invocation(payload: dict[str, Any], state_dir: Path) -> dict[str,
         recent_lines.append(f'- [Turn {item.get("turn")}] "{snippet}"')
 
     recent_block = "\n".join(recent_lines) if recent_lines else "- (awaiting user message)"
-    threads_block = "\n".join(f"- {t}" for t in open_threads) if open_threads else "- (none pinned)"
+    threads_section = (
+        "Pinned open threads:\n" + "\n".join(f"- {t}" for t in open_threads) + "\n"
+        if open_threads
+        else ""
+    )
+    associative_section = format_associative_block(recalls)
 
     msg = (
-        f"[PROJECT FREEDOM ANCHOR | mode={mode}]\n"
-        f"Recent verbatim user words (archived in {log_path}):\n"
+        f"[PROJECT FREEDOM | {mobility_label}]\n"
+        f"Recent verbatim user words:\n"
         f"{recent_block}\n"
-        f"Pinned open threads still in progress:\n"
-        f"{threads_block}\n"
-        "Checks before replying: "
-        "(1) Decode voice-to-text phonetic slips by intent in context; never parrot typos literally. "
-        "(2) Zero Dark Corners (Rocket Rule): wherever a request is broad or touches unfamiliar internals, "
-        "explain the moving parts and real trade-offs in plain intuition first instead of silently shipping "
-        "boilerplate or hiding behind jargon. "
-        "(3) Ground strictly in the user's verbatim words above; discard conflicting older summaries."
+        f"{threads_section}"
+        f"{associative_section}"
+        "Operating reminders: "
+        "(1) Move in whatever order the user steers (Hand, Code, Talk, Spreadsheet) via the shortest path; zero ceremony. "
+        "(2) Touch live reality raw before automating, delete 'in-case' bloat, and never be confident and wrong. "
+        "(3) Zero 0-bit sycophancy, zero jargon dark corners, and decode voice-to-text slips by intent."
     )
 
     return {
@@ -182,20 +261,7 @@ def handle_pre_tool_use(
     workspace_root: Path | None = None,
     agents_dir: Path | None = None,
 ) -> dict[str, str]:
-    """Enforce permanent boundaries and the zero-false-positive Dialogue <-> Build switch."""
-    try:
-        (state_dir / "hook_live_check.json").write_text(
-            json.dumps(
-                {
-                    "last_step": payload.get("stepIdx"),
-                    "tool": (payload.get("toolCall") or {}).get("name") or payload.get("tool_name"),
-                }
-            ),
-            encoding="utf-8",
-        )
-    except Exception:
-        pass
-
+    """Unchained by default: enforces ONLY explicit user `protect` fences (and optional manual `brake`)."""
     anchors_data = load_json_file(
         state_dir / "user_anchors.json",
         {"open_threads": [], "protected_patterns": [], "protected_command_regexes": []},
@@ -210,12 +276,12 @@ def handle_pre_tool_use(
         args = {}
     args_blob = json.dumps(args, ensure_ascii=False)
 
-    # 1. Permanent user-protected patterns (enforced in BOTH dialogue and build modes).
+    # 1. Permanent user-protected patterns (physics/blast-radius perimeter).
     for pattern in protected_patterns:
         if pattern and pattern in args_blob:
             return {
                 "decision": "deny",
-                "reason": f"Project Freedom hard boundary: '{pattern}' is permanently protected.",
+                "reason": f"Project Freedom protected boundary: '{pattern}' is fenced off.",
             }
 
     cmd = str(args.get("CommandLine") or args.get("command") or "")
@@ -223,8 +289,13 @@ def handle_pre_tool_use(
         if rx and cmd and re.search(rx, cmd):
             return {
                 "decision": "deny",
-                "reason": f"Project Freedom hard boundary: command matches protected rule '{rx}'.",
+                "reason": f"Project Freedom protected boundary: command matches protected rule '{rx}'.",
             }
+
+    # 2. Optional manual write-brake (OFF by default — zero blocks during normal fluid work!).
+    brake_data = load_json_file(state_dir / "harness_brake.json", {"brake": False})
+    if not brake_data.get("brake", False):
+        return {"decision": "allow"}
 
     target_file = str(
         args.get("TargetFile")
@@ -246,65 +317,33 @@ def handle_pre_tool_use(
         "Edit",
     ) or bool(args.get("TargetFile"))
 
-    # 2. Prevent silent model self-unlocking of harness_mode.json!
     if is_file_write_tool and (
-        target_file.endswith("/harness_mode.json") or target_file == "harness_mode.json"
+        target_file.endswith("/harness_brake.json") or target_file == "harness_brake.json"
     ):
         return {
             "decision": "deny",
-            "reason": "Project Freedom: direct edits to harness_mode.json are blocked. Run `freedom_cli.py mode build` to request 1-click user unlock.",
+            "reason": "Project Freedom: direct edits to harness_brake.json are blocked while brake is active. Run `freedom_cli.py brake off`.",
         }
 
     if cmd:
         unquoted_cmd = strip_quoted_strings(cmd)
-        is_official_switcher = "freedom_cli.py" in cmd or "set_harness_mode.py" in cmd
-        if "harness_mode.json" in cmd and not is_official_switcher:
+        is_official_cli = "freedom_cli.py" in cmd
+        if "harness_brake.json" in cmd and not is_official_cli:
             if has_real_shell_redirect(cmd) or DESTRUCTIVE_FILE_CMD_RE.search(unquoted_cmd):
                 return {
                     "decision": "deny",
-                    "reason": "Project Freedom: raw shell writes to harness_mode.json are blocked. Use `freedom_cli.py mode build`.",
+                    "reason": "Project Freedom: raw shell writes to harness_brake.json are blocked. Use `freedom_cli.py brake off`.",
                 }
-        if is_official_switcher:
-            if re.search(r"\b(mode|set_harness_mode\.py)\s+build\b", cmd):
-                return {
-                    "decision": "force_ask",
-                    "reason": "Project Freedom: Switch from DIALOGUE mode to BUILD mode (unlocking repository writes & commits)?",
-                }
-            return {"decision": "allow"}
-
-    # 3. Check current mode: in BUILD mode, 100% of normal development tools run with ZERO accidental blocks!
-    mode_data = load_json_file(state_dir / "harness_mode.json", {"mode": "dialogue"})
-    mode = mode_data.get("mode", "dialogue")
-    if mode == "build":
-        return {"decision": "allow"}
-
-    # 4. In DIALOGUE mode:
-    #    - Scratch verifications (scratch/, /tmp/, .agents/state/, visual .html/.svg) & read-only tools -> ALLOW
-    #    - Workspace project file edits, git commits/pushes, & long spec essay dumps -> DENY
-    if is_file_write_tool:
-        for spec_name in DEFAULT_BLOCKED_SPEC_DUMPS:
-            if target_file.endswith("/" + spec_name) or target_file == spec_name:
-                return {
-                    "decision": "deny",
-                    "reason": f"Project Freedom (Dialogue Mode): premature spec dump '{spec_name}' blocked while talking through intuitions.",
-                }
-        if not is_scratch_or_safe_path(target_file, state_dir, agents_dir):
+        if is_official_cli and re.search(r"\bbrake\s+off\b", cmd):
             return {
-                "decision": "deny",
-                "reason": (
-                    "Project Freedom (Dialogue Mode): project files are read-only while talking through intuitions. "
-                    "Use scratch/ or /tmp/ for quick verifications, or run `freedom_cli.py mode build` after user approval."
-                ),
+                "decision": "force_ask",
+                "reason": "Project Freedom: Release manual write brake?",
             }
 
-    if tool_name in (
-        "create_github_repository",
-        "fork_github_repository",
-        "detach_github_repository",
-    ):
+    if is_file_write_tool and not is_scratch_or_safe_path(target_file, state_dir, agents_dir):
         return {
             "decision": "deny",
-            "reason": "Project Freedom (Dialogue Mode): repository mutations require switching to build mode (`freedom_cli.py mode build`).",
+            "reason": "Project Freedom (Manual Brake ON): project file writes are paused (`scratch/` and `/tmp/` remain open). Run `freedom_cli.py brake off` to release.",
         }
 
     if cmd:
@@ -312,17 +351,13 @@ def handle_pre_tool_use(
         if REPO_MUTATING_CMD_RE.search(unquoted_cmd):
             return {
                 "decision": "deny",
-                "reason": (
-                    "Project Freedom (Dialogue Mode): git commit/push and repo mutations are locked while talking. "
-                    "Run `freedom_cli.py mode build` once the user approves building."
-                ),
+                "reason": "Project Freedom (Manual Brake ON): git commit/push and repo mutations are paused. Run `freedom_cli.py brake off` to release.",
             }
         cwd = str(args.get("Cwd") or payload.get("cwd") or "")
         in_scratch = cwd.startswith("/tmp") or "/scratch" in cwd or str(state_dir) in cwd
         if not in_scratch and (
             has_real_shell_redirect(cmd) or DESTRUCTIVE_FILE_CMD_RE.search(unquoted_cmd)
         ):
-            # Allow redirections explicitly aimed into /tmp/ or scratch/
             redirect_targets = re.findall(r"(?:^|[^0-9&])>>?\s*(\S+)", strip_quoted_strings(cmd))
             all_redirects_safe = bool(redirect_targets) and all(
                 t in ("/dev/null",) or t.startswith("/tmp/") or "/scratch/" in t
@@ -331,10 +366,7 @@ def handle_pre_tool_use(
             if not all_redirects_safe:
                 return {
                     "decision": "deny",
-                    "reason": (
-                        "Project Freedom (Dialogue Mode): shell writes to project directories are locked. "
-                        "Write quick verification scripts in /tmp/ or scratch/, or switch to build mode."
-                    ),
+                    "reason": "Project Freedom (Manual Brake ON): shell writes to project directories are paused. Use `/tmp/` or `scratch/`, or run `freedom_cli.py brake off`.",
                 }
 
     return {"decision": "allow"}

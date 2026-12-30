@@ -1,19 +1,22 @@
 ---
 name: recall-user-words
-description: Search or inspect the user's exact verbatim historical messages from user_verbatim_log.jsonl instead of relying on compacted AI summaries. Use whenever checking past user requirements, nuances, open threads, or after context compaction.
+description: Search verbatim human history or unspool contiguous associative memory episodes from Project Freedom's SQLite FTS5 + ACT-R memory store instead of relying on compacted AI summaries.
 ---
 
-# Recall Verbatim User Words (Project Freedom)
+# Recall Verbatim & Associative Human Memory (Project Freedom)
 
-Never rely on AI-written compaction summaries when verifying what the user actually asked or meant. Query the append-only verbatim log directly:
+Never rely on AI-written compaction summaries when checking past user intent, forgotten tasks, or earlier decisions. Query the human-only memory store directly:
 
 ```bash
-# View the last 8 verbatim user turns
+# 1. Associative brain recall (ACT-R decay + 1-hop spreading activation + prospective boost)
+python3 ./.agents/scripts/freedom_cli.py recall --associative "immigration fees canada"
+
+# 2. Unspool an entire contiguous conversation episode around an Episode ID
+python3 ./.agents/scripts/freedom_cli.py recall --episode 12 --before 2 --after 6
+
+# 3. View the last 8 verbatim user turns in the current workspace
 python3 ./.agents/scripts/freedom_cli.py recall --last 8
 
-# Search all verbatim user messages by regex or keyword
-python3 ./.agents/scripts/freedom_cli.py recall --query "architecture|contract|budget" --last 15
-
-# Inspect a specific turn number verbatim
-python3 ./.agents/scripts/freedom_cli.py recall --turn 12
+# 4. Exact regex/keyword search across verbatim user turns
+python3 ./.agents/scripts/freedom_cli.py recall --query "spreadsheet|formula" --last 15
 ```

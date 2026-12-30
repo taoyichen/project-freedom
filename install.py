@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""60-second zero-dependency installer for Project Freedom."""
+"""60-second zero-dependency installer for Project Freedom v2 (`--link` symlink or pullable standalone)."""
 
 from __future__ import annotations
 
@@ -10,9 +10,21 @@ from pathlib import Path
 import shutil
 
 REPO_ROOT = Path(__file__).resolve().parent
+DEFAULT_UPSTREAM_GIT = "https://github.com/taoyichen/project-freedom.git"
 
 
-def install_to_target(target_workspace: Path, initial_mode: str = "dialogue") -> Path:
+def _remove_existing(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def install_to_target(
+    target_workspace: Path,
+    link: bool = False,
+    upstream_git: str = DEFAULT_UPSTREAM_GIT,
+) -> Path:
     target_workspace = target_workspace.expanduser().resolve()
     agents_dir = target_workspace / ".agents"
     scripts_dir = agents_dir / "scripts"
@@ -24,24 +36,52 @@ def install_to_target(target_workspace: Path, initial_mode: str = "dialogue") ->
     for d in (scripts_dir, rules_dir, skill_dir, state_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    if pkg_dst.exists():
-        shutil.rmtree(pkg_dst)
-    shutil.copytree(
-        REPO_ROOT / "project_freedom",
-        pkg_dst,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
-    )
-    shutil.copy2(REPO_ROOT / "project_freedom" / "cli.py", scripts_dir / "freedom_cli.py")
-    (scripts_dir / "freedom_cli.py").chmod(0o755)
+    # Remove stale v1 listening-stance.md rule so guidelines never duplicate on upgrade
+    _remove_existing(rules_dir / "listening-stance.md")
 
-    shutil.copy2(REPO_ROOT / "templates" / "rules" / "listening-stance.md", rules_dir / "listening-stance.md")
-    shutil.copy2(
-        REPO_ROOT / "templates" / "skills" / "recall-user-words" / "SKILL.md",
-        skill_dir / "SKILL.md",
-    )
+    rule_src = REPO_ROOT / "FREEDOM.md"
+    skill_src = REPO_ROOT / "templates" / "skills" / "recall-user-words" / "SKILL.md"
+    pkg_src = REPO_ROOT / "project_freedom"
+    cli_src = pkg_src / "cli.py"
+
+    _remove_existing(rules_dir / "FREEDOM.md")
+    _remove_existing(skill_dir / "SKILL.md")
+    _remove_existing(pkg_dst)
+    _remove_existing(scripts_dir / "freedom_cli.py")
+
+    if link:
+        (rules_dir / "FREEDOM.md").symlink_to(rule_src)
+        (skill_dir / "SKILL.md").symlink_to(skill_src)
+        pkg_dst.symlink_to(pkg_src, target_is_directory=True)
+        # Write a thin wrapper script for freedom_cli.py so SCRIPT_DIR resolves inside <target>/.agents/scripts/
+        wrapper = (
+            "#!/usr/bin/env python3\n"
+            "import os\n"
+            "from pathlib import Path\n"
+            "import sys\n"
+            "SCRIPT_DIR = Path(__file__).expanduser().absolute().parent\n"
+            "os.environ.setdefault('PROJECT_FREEDOM_AGENTS_DIR', str(SCRIPT_DIR.parent))\n"
+            "if str(SCRIPT_DIR) not in sys.path:\n"
+            "    sys.path.insert(0, str(SCRIPT_DIR))\n"
+            "from project_freedom.cli import main\n"
+            "if __name__ == '__main__':\n"
+            "    raise SystemExit(main())\n"
+        )
+        (scripts_dir / "freedom_cli.py").write_text(wrapper, encoding="utf-8")
+        (scripts_dir / "freedom_cli.py").chmod(0o755)
+    else:
+        shutil.copy2(rule_src, rules_dir / "FREEDOM.md")
+        shutil.copy2(skill_src, skill_dir / "SKILL.md")
+        shutil.copytree(
+            pkg_src,
+            pkg_dst,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        )
+        shutil.copy2(cli_src, scripts_dir / "freedom_cli.py")
+        (scripts_dir / "freedom_cli.py").chmod(0o755)
 
     hooks_cfg = {
-        "project-freedom-user-anchor": {
+        "project-freedom-memory-anchor": {
             "PreInvocation": [
                 {
                     "type": "command",
@@ -50,7 +90,7 @@ def install_to_target(target_workspace: Path, initial_mode: str = "dialogue") ->
                 }
             ]
         },
-        "project-freedom-dialogue-gate": {
+        "project-freedom-perimeter": {
             "PreToolUse": [
                 {
                     "matcher": "",
@@ -67,14 +107,24 @@ def install_to_target(target_workspace: Path, initial_mode: str = "dialogue") ->
     }
     (agents_dir / "hooks.json").write_text(json.dumps(hooks_cfg, indent=2) + "\n", encoding="utf-8")
 
-    # Ensure private verbatim conversation logs inside .agents/state/ are ignored by git
-    (agents_dir / ".gitignore").write_text("state/\n__pycache__/\n*.pyc\n", encoding="utf-8")
+    # Never let private verbatim logs or associative SQLite databases leak into Git
+    (agents_dir / ".gitignore").write_text("state/\n*.db\n*.db-wal\n*.db-shm\n__pycache__/\n*.pyc\n", encoding="utf-8")
 
-    mode_file = state_dir / "harness_mode.json"
-    if not mode_file.exists():
-        mode_file.write_text(
+    upstream_meta = {
+        "upstream_git": upstream_git,
+        "linked_source": str(REPO_ROOT) if link else "",
+        "installed_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    (agents_dir / "freedom_upstream.json").write_text(
+        json.dumps(upstream_meta, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    brake_file = state_dir / "harness_brake.json"
+    if not brake_file.exists():
+        brake_file.write_text(
             json.dumps(
-                {"mode": initial_mode, "updated_utc": datetime.now(timezone.utc).isoformat()},
+                {"brake": False, "updated_utc": datetime.now(timezone.utc).isoformat()},
                 indent=2,
             )
             + "\n",
@@ -101,7 +151,7 @@ def install_to_target(target_workspace: Path, initial_mode: str = "dialogue") ->
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Install Project Freedom into any workspace in under 60 seconds (zero dependencies)."
+        description="Install Project Freedom v2 into any workspace in under 60 seconds (zero dependencies)."
     )
     parser.add_argument(
         "--target",
@@ -109,18 +159,23 @@ def main() -> int:
         help="Target workspace directory (creates or updates <target>/.agents/)",
     )
     parser.add_argument(
-        "--mode",
-        choices=("dialogue", "build"),
-        default="dialogue",
-        help="Initial harness mode (default: dialogue)",
+        "--link",
+        action="store_true",
+        help="Symlink FREEDOM.md and project_freedom/ to this repo clone so one `git pull` updates all linked projects",
+    )
+    parser.add_argument(
+        "--upstream",
+        default=DEFAULT_UPSTREAM_GIT,
+        help="Upstream Git URL used by `freedom_cli.py pull` in standalone installs",
     )
     args = parser.parse_args()
-    agents_dir = install_to_target(Path(args.target), initial_mode=args.mode)
+    agents_dir = install_to_target(Path(args.target), link=args.link, upstream_git=args.upstream)
     cli_rel = agents_dir / "scripts" / "freedom_cli.py"
-    print(f"Project Freedom installed into: {agents_dir}")
-    print(f"  Check status : python3 {cli_rel} status")
-    print(f"  Pin a thread : python3 {cli_rel} pin \"My core architectural question\"")
-    print(f"  Recall words : python3 {cli_rel} recall --last 10")
+    mode_desc = "symlinked (live-updating)" if args.link else "standalone (run `pull` anytime to update)"
+    print(f"Project Freedom v2 installed ({mode_desc}) into: {agents_dir}")
+    print(f"  Check status     : python3 {cli_rel} status")
+    print(f"  Pull updates     : python3 {cli_rel} pull")
+    print(f"  Associative find : python3 {cli_rel} recall --associative \"my topic\"")
     return 0
 
 

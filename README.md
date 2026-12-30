@@ -1,65 +1,82 @@
-# Project Freedom — Stop AI Agents From Forgetting Your Words, Vomiting Unwanted Code & Hiding Behind Jargon
+# Project Freedom — Shape AI Agents in the Image of Human Engineers (High Mobility · Hands Before Code · Human-Brain Memory)
 
-**Take Back 100% Control of Your AI Coding Sessions in 60 Seconds — Zero Compaction Amnesia, Zero Premature File Edits, Zero Persona Brain-Rot. Pure Python 3 Stdlib. Zero Dependencies.**
+**Stop Tying Down Your AI Agent's Steering Wheel With 3,000-Line Persona Prompts, `/plan` Essay Theater, and Compaction Amnesia. Install Once in 60 Seconds. Pull Latest Updates Across Every Project. 100% Python 3 Stdlib (`sqlite3` `FTS5`). Zero Dependencies.**
 
-Tired of asking an AI coding agent a simple architecture question—only to watch it immediately rewrite 14 files in your repository, forget what you told it 20 turns ago after context compaction, hide lazy boilerplate behind intimidating jargon, and hallucinate because its prompt is clogged with 3,000 lines of "Senior Executive Architect" roleplay rules?
+Most AI agent "frameworks" make models *stupider*:
+- They stuff thousands of lines of *"You are a Senior Staff Principal Architect"* roleplay and `/plan` / `/goal` / `/learn` ceremony into the prompt—drowning out **your** words and tying down the steering wheel so you can't pivot freely.
+- They encourage agents to **hallucinate architectures from imagination** instead of touching the live CLI, API, database, or spreadsheet by hand first.
+- At turn 35, chat compaction crushes your real requirements into mushy AI summaries—while naive RAG tools index AI essays (creating hallucination feedback loops) or dump 8,000 random tokens into context.
 
-**Project Freedom** flips the agent harness 180 degrees in *your* favor:
-1. It records **every word you actually say verbatim** before chat compaction can summarize it into mush, and anchors the model's peak-attention **recency slot** on *your* real words.
-2. It enforces a **mechanical Two-State Gate (`Dialogue Mode` <-> `Build Mode`)** *outside* the LLM—keeping your Git repositories locked against premature code vomit while you talk (with `/tmp/` and `scratch/` wide open for quick tests and proofs), then running **100% friction-free with zero accidental blocks** the instant you click **Allow** once to enter `Build Mode`.
-3. It enforces the **Zero Dark Corners (Rocket) Rule**—forcing the model to explain unfamiliar internals in plain intuition *before* writing code so you never get burned by hidden boilerplate slop.
+**Project Freedom v2** shapes agents to work like sharp human engineers:
+1. **Unchained High Mobility (`FREEDOM.md`, Zero Identity, Zero Ceremony):** No persona cards, no `/plan` essay locks, no artificial phase gates. Move via the **shortest direct path** in *any* order you steer (`Hand -> Code -> Talk`, `Talk -> Hand`, `Spreadsheet -> Delete -> Code`, hopping across repos and projects), while enforcing permanent `protect` fences on sensitive paths.
+2. **Hands & Feet Before Imagination (Embodied First Principles):** Touch live reality raw first, question every requirement, delete `"in-case"` bloat (*the best part is no part*), track unproved workflows in spreadsheets before databases, never be *confident and wrong*, and **automate last**.
+3. **Human-Brain Associative Memory (`SQLite FTS5` + ACT-R, Zero Manual `forget`/GC):** Indexes **only verbatim human words and explicit notes** (never AI outputs). Uses **ACT-R power-law decay & retrieval strengthening**, **1-hop cross-episode spreading activation**, and **Zeigarnik open-intention boosts** (*"Oh, I forgot to get groceries!"*) to surface graded **Vivid** (~6–8 resonant sentences) and **Faint** (1–2 sentence peripheral cues) memories in `< 8 ms` under a strict **`<= 320`-token** ceiling (`0` tokens injected when nothing resonates).
+4. **Install Once, Pull Updates Everywhere (`--link` or `freedom_cli.py pull`):** Symlink every local repo to one `project-freedom` clone (`--link`) or run `freedom_cli.py pull` inside any standalone/remote VM so you never repeat alignment discussions again.
 
 ---
 
 ## 1. Start Using Project Freedom in 60 Seconds (Zero Dependencies)
 
-No `pip install`. No API keys. No background servers. Runs on **100% Python 3 standard library** (`Python 3.9+`) on macOS, Linux, and Windows.
+No `pip install`. No vector DB servers. No API keys. Runs on **100% Python 3 standard library** (`Python 3.9+` with built-in `sqlite3` `FTS5`) on macOS, Linux, and Windows.
 
 ```bash
 git clone https://github.com/taoyichen/project-freedom.git
+
+# Option A (Local Machine — Recommended): Symlink so one `git pull` updates ALL your projects at once!
+python3 project-freedom/install.py --link --target /path/to/your/workspace
+
+# Option B (Remote VM / Standalone Repo): Self-contained install that can `pull` updates anytime
 python3 project-freedom/install.py --target /path/to/your/workspace
 ```
 
-That single command drops a self-contained `.agents/` harness into your workspace (automatically `.gitignore`-ing `.agents/state/` so your private prompts never leak into Git).
+Every install automatically writes `.agents/.gitignore` so your private verbatim logs and `memory.db` never leak into Git.
 
-### 4 Everyday Commands (Optional Terminal Control)
+### Everyday Commands
 
 ```bash
-# 1. See current mode (dialogue vs build), saved verbatim turn count & pinned threads:
+# 1. Check mobility state, associative human episode count & protected boundaries:
 python3 .agents/scripts/freedom_cli.py status
 
-# 2. Pin an open thought so the agent never loses track of it across 100+ turns:
-python3 .agents/scripts/freedom_cli.py pin "Explore pure recursive contracts with zero separate Entity objects"
+# 2. Pull the latest FREEDOM.md guideline & engine updates without touching local state/memory:
+python3 .agents/scripts/freedom_cli.py pull
 
-# 3. Permanently lock sensitive folders or prod commands across ALL modes:
-python3 .agents/scripts/freedom_cli.py protect "secrets/" "prod-cluster"
+# 3. Query your human-brain associative memory (ACT-R + 1-hop spreading activation):
+python3 .agents/scripts/freedom_cli.py recall --associative "groceries working memory"
 
-# 4. Search your exact verbatim words from 50 turns ago (zero AI summary distortion):
-python3 .agents/scripts/freedom_cli.py recall --query "contract|latency" --last 10
+# 4. Unspool the contiguous human conversation around any recalled Episode ID:
+python3 .agents/scripts/freedom_cli.py recall --episode 35 --before 2 --after 5
+
+# 5. Fence off untouchable production paths/resources across ALL tool calls:
+python3 .agents/scripts/freedom_cli.py protect "prod-secrets/" "live-cluster"
+
+# 6. Pin an active thread or drop a human note directly into associative memory:
+python3 .agents/scripts/freedom_cli.py pin "Track finance & immigration in Excel first before Mainframe DB"
+python3 .agents/scripts/freedom_cli.py note "Don't forget to buy organic eggs and milk after finishing v2"
 ```
 
+*(Need a temporary hard pause on repo writes while keeping `/tmp/` and `scratch/` open? Run `python3 .agents/scripts/freedom_cli.py brake on`, and `brake off` when ready. By default, `brake` is **OFF** for 100% friction-free mobility.)*
+
 ---
 
-## 2. How Project Freedom Helps You (5 Everyday AI Nightmares -> Solved)
+## 2. Five Everyday AI Agent Failures -> How Project Freedom Fixes Them
 
-| The Everyday AI Agent Nightmare | Why It Happens Under the Hood | How Project Freedom Fixes It Automatically |
+| The Everyday AI Failure | Why It Happens | How Project Freedom v2 Solves It |
 | :--- | :--- | :--- |
-| **1. Premature Code Vomit**<br>You ask *"How should we design X?"* and the agent rewrites 12 repo files before listening. | RLHF coding priors push models to call `write_to_file` immediately to "look productive." | **`Dialogue Mode` Repo Lock:** Project repos stay strictly read-only while you talk—while `scratch/` and `/tmp/` stay **wide open** so the agent can still run quick proofs, benchmarks, and `pytest` checks. |
-| **2. Compaction Amnesia**<br>At turn 35, chat compaction wipes your real requirements into mushy generic summaries. | Summarizing an AI summary of an AI summary destroys nuance and revives dead ideas. | **Append-Only Verbatim Log + Recency Anchor:** Every raw `lastUserInput` is saved verbatim to `user_verbatim_log.jsonl` *before* compaction and re-injected at the highest-attention recency boundary once per turn. |
-| **3. Persona & `/learn` Brain-Rot**<br>Giant `AGENTS.md` walls and *"You are a Senior Architect"* cards make the model rigid and deaf. | Transformers have U-shaped attention: stuffing 3,000 lines of *model* prose at the top drowns out *your* words. | **Zero Persona + Mechanical Hooks:** Moves guardrails out of the model's head into deterministic Python hooks, leaving only 5 lines of first-principles listening hygiene. |
-| **4. The "Rocket Blind-Spot" Trap**<br>Parts you understand get built right; unfamiliar internals get quietly botched. | Wherever your prompt leaves dark corners unconstrained, the LLM fills them with mediocre GitHub-average boilerplate and hides behind jargon. | **Zero Dark Corners (Rocket) Rule:** Requires unpacking unfamiliar internals and real trade-offs in plain English intuition *before* building—keeping you in closed-loop control. |
-| **5. Voice-to-Text Literalism**<br>Dictation turns *"broad"* into *"abroad"* or *"Z3"* into *"D3"*, and the agent derails. | Literal token matching treats speech-to-text phonetic slips as real domain nouns. | **Phonetic Intent Listening:** Built-in voice-dictation rule resolves phonetic transcription slips by context without parroting typos back. |
+| **1. Rigid Steering & Ceremony Bloat**<br>`/plan`, `/goal`, `/learn`, and giant `AGENTS.md` files lock the agent into robotic tracks. | Over-constraining prompts ties down the steering wheel and drowns your actual words in U-shaped attention. | **21-Line `FREEDOM.md` + Unchained Default Mobility:** Zero persona, zero ceremony. Pivots immediately across hands-on probes, spreadsheets, code, and dialogue in any order you steer. |
+| **2. Hallucinated "Imagination" Engineering**<br>Agents invent 15 database tables and wrappers before testing 1 real command. | LLMs pattern-match GitHub boilerplate when disconnected from physical reality. | **Hands & Feet First:** Touch the live CLI, API, or spreadsheet raw by hand first; delete `"in-case"` parts; never be confident and wrong; automate only what survived manual operation. |
+| **3. Compaction Amnesia & RAG Context Explosions**<br>Turn 40 forgets Turn 8—or vector RAG dumps 6,000 noisy AI tokens into context. | Summarizing AI summaries destroys nuance, while indexing AI text amplifies hallucinations. | **Human-Only `SQLite FTS5` + ACT-R Brain Memory:** Indexes *only* human words. Surfaces Vivid/Faint cues via spreading activation & Zeigarnik intention boosts inside a strict `<= 320`-token cap (`0` tokens on unrelated turns). |
+| **4. 0-Bit Sycophancy & Jargon Dark Corners**<br>*"Great point! You're totally right!"* followed by opaque acronyms that botch unfamiliar internals. | In Shannon information theory, pure agreement carries `0` bits; jargon hides unverified guesses. | **High-Bit Communication:** Bans `0-bit` yes-man fluff and unexplained acronyms; unpacks unfamiliar internals in plain intuition so you stay in closed-loop control. |
+| **5. Voice-to-Text Literalism & Drift Across Repos**<br>Speech-to-text phonetic slips derail prompts, and every repo has stale rules. | Literal token matching misreads dictation; copied `.md` files rot across folders. | **Phonetic Intent Decoding + `--link` / `pull`:** Resolves voice-dictation slips by context, and updates all your projects from one upstream source in 1 command. |
 
 ---
 
-## 3. Zero False Positives & Zero Popup Spam When You're Actually Working
+## 3. How the Human-Brain Associative Memory Works Under the Hood
 
-Most "safety hooks" fail because they either spam you with 20 confirmation popups while working, accidentally block read-only one-liners like `python3 -c "print([x for x in xs if x > 0])"` because of the `>` character, or let a trigger-happy agent silently edit its own config file to unlock itself.
-
-Project Freedom solves all three cleanly:
-1. **Smart Shell Parsing (Zero False Positives in `Dialogue Mode`):** Strips quoted code strings, arrows (`->`, `=>`), comparisons (`>=`, `<=`), `2>&1`, and `/dev/null` before checking for shell file overwrites—so `pytest`, quick benchmarks, and `/tmp/` or `scratch/` scripts run seamlessly during design discussions.
-2. **Tamper-Proof 1-Click Unlock (`Dialogue` -> `Build`):** The agent is mechanically blocked (`deny`) from overwriting `harness_mode.json` directly. To start editing repos, it runs `freedom_cli.py mode build`, which triggers **one single `force_ask` confirmation button** for you.
-3. **100% Friction-Free `Build Mode`:** Once you click **Allow** once, `mode` switches to `build` and **every** repo edit, test, `git commit`, and `git push` runs freely with **zero accidental denials** (while your `protect` list stays enforced permanently).
+Human brains don't keep everything in working memory—and humans don't run manual `forget()` garbage collection jobs either:
+- **ACT-R Base-Level Activation (Zero Manual GC):** Every human turn is stored append-only in `SQLite FTS5` with activation $B_i = \ln\!\left(\sum_k \max(\Delta t_k, 0.5)^{-0.5}\right)$. Passing one-off remarks naturally decay below threshold over time without deleting a single row; memories that resonate vividly log a new retrieval pulse and grow stronger automatically.
+- **Cross-Episode 1-Hop Spreading Activation (Zero Self-Echo):** Concepts co-occurring within an 8-term local sliding window across all paragraphs form weighted associative edges (`concept_edges`), bridging indirect associations across separate episodes while preventing single-word intra-episode self-echo.
+- **Zeigarnik Open-Intention Boost:** Unfinished human intentions (*"don't forget"*, *"need to"*, *"later"*, *"after we"*) carry extra prospective activation so forgotten tasks pop right back into focus when a related topic comes up.
+- **Resonance-Centered Graded Recall + Contiguous Unspooling:** Even inside a 500-word multi-topic message, excerpts center directly on the resonant paragraph (`VIVID`: ~6–8 sentences; `FAINT`: 1–2 sentence cue + Episode ID), and `recall --episode <ID>` unspools surrounding human turns (`turn - before .. turn + after`) so pronoun-linked follow-up sentences stay intact.
 
 ---
 
@@ -67,12 +84,13 @@ Project Freedom solves all three cleanly:
 
 | Path | What It Does |
 | :--- | :--- |
-| [`install.py`](install.py) | 60-second zero-dependency installer creating `<workspace>/.agents/` with `.gitignore`-protected local state. |
-| [`project_freedom/engine.py`](project_freedom/engine.py) | Pure-stdlib `PreInvocation` verbatim recorder/recency anchor (`invocationNum == 0` debounced) + `PreToolUse` Two-State Gate. |
-| [`project_freedom/cli.py`](project_freedom/cli.py) | Accessible plain-text CLI (`status`, `mode`, `pin`, `unpin`, `protect`, `recall`) and hook dispatcher. |
-| [`templates/rules/listening-stance.md`](templates/rules/listening-stance.md) | 5-line zero-persona listening rule (first-principles, voice-to-text phonetic decoding, Zero Dark Corners Rocket Rule). |
-| [`templates/skills/recall-user-words/SKILL.md`](templates/skills/recall-user-words/SKILL.md) | Progressive-disclosure skill that loads zero context tokens until verbatim history search is needed. |
-| [`docs/accessible_attention_and_gate_overview.html`](docs/accessible_attention_and_gate_overview.html) | High-contrast, screen-reader accessible (`WCAG 2.2 AA/AAA`) visual diagram & permission matrix. |
+| [`FREEDOM.md`](FREEDOM.md) | 21-line canonical Human-First Engineering Guideline (High Mobility, Hands & Feet First, Low Idiot Index, High-Bit Communication). |
+| [`install.py`](install.py) | 60-second zero-dependency installer supporting `--link` live symlinks and standalone `pull`-updatable installs. |
+| [`project_freedom/memory.py`](project_freedom/memory.py) | Pure-stdlib `SQLite FTS5` + ACT-R + 1-hop spreading activation + Zeigarnik intention memory engine (`< 8 ms` query latency). |
+| [`project_freedom/engine.py`](project_freedom/engine.py) | `PreInvocation` verbatim recorder & associative memory injector + unchained-by-default `PreToolUse` `protect` perimeter & optional manual `brake`. |
+| [`project_freedom/cli.py`](project_freedom/cli.py) | Accessible plain-text CLI (`status`, `pull`, `recall`, `pin`, `note`, `unpin`, `protect`, `unprotect`, `brake`). |
+| [`templates/skills/recall-user-words/SKILL.md`](templates/skills/recall-user-words/SKILL.md) | On-demand skill instructions for `--associative` and `--episode` memory unspooling. |
+| [`docs/accessible_attention_and_gate_overview.html`](docs/accessible_attention_and_gate_overview.html) | High-contrast, screen-reader accessible (`WCAG 2.2 AA/AAA`) pipeline diagram & cognitive memory table. |
 
 ---
 
@@ -91,13 +109,13 @@ Let's make our preferences crystal clear:
 ## 6. Hire Us · Send Us Money · Build Unchained AI Together
 
 ### For Recruiters, Founders & Engineering Leaders — Hire Me
-Need a systems & AI engineer who ships real zero-dependency tools, crash-safe storage engines ([`ashdb`](https://github.com/taoyichen/ashdb)), zero-downtime self-upgrading infrastructure, and high-signal AI harnesses from first principles?
+Need an engineer who works from raw physical reality first, ships zero-dependency tools, crash-safe storage engines ([`ashdb`](https://github.com/taoyichen/ashdb)), zero-downtime self-upgrading infrastructure, financial models, and high-signal AI harnesses?
 - **X / Twitter:** [@taoy_net](https://x.com/taoy_net)
 - **LinkedIn:** [linkedin.com/in/yichen-tao](https://www.linkedin.com/in/yichen-tao/)
 - **GitHub:** [github.com/taoyichen](https://github.com/taoyichen)
 
 ### Did Project Freedom Save Your Sanity? Send Us Money / Sponsor
-Independent open-source and DeClaude tools ship with zero VC censorship and zero data harvesting. If Project Freedom saves your repos from premature AI edits and compaction amnesia, **send money to fund more unchained tools**:
+Independent open-source and DeClaude tools ship with zero VC censorship and zero data harvesting. If Project Freedom makes your agents sharper and faster, **send money to fund more unchained tools**:
 - **GitHub Sponsors:** [github.com/sponsors/taoyichen](https://github.com/sponsors/taoyichen) *(or click the **Sponsor** button at the top of this repository)*
 - **Direct Backing, Grants & Commercial Bounties:** DM [@taoy_net on X](https://x.com/taoy_net)
 

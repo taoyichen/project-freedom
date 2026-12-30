@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Accessible CLI & hook entrypoint for Project Freedom (zero external dependencies)."""
+"""Accessible CLI, live updater (`pull`), & hook entrypoint for Project Freedom v2 (zero dependencies)."""
 
 from __future__ import annotations
 
@@ -8,12 +8,18 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 
-# Ensure standalone execution inside .agents/scripts/ finds sibling project_freedom/
-SCRIPT_DIR = Path(__file__).resolve().parent
-for candidate in (SCRIPT_DIR, SCRIPT_DIR.parent):
-    if (candidate / "project_freedom").is_dir() and str(candidate) not in sys.path:
+DEFAULT_UPSTREAM_GIT = "https://github.com/taoyichen/project-freedom.git"
+
+# Ensure standalone execution inside .agents/scripts/ finds sibling project_freedom/ (including symlinks)
+SCRIPT_PATH = Path(__file__).resolve()
+SCRIPT_DIR = Path(__file__).parent.resolve()
+for candidate in (SCRIPT_DIR, SCRIPT_DIR.parent, SCRIPT_PATH.parent, SCRIPT_PATH.parent.parent):
+    if (candidate / "project_freedom").exists() and str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))
 
 from project_freedom.engine import (  # noqa: E402
@@ -23,12 +29,28 @@ from project_freedom.engine import (  # noqa: E402
     read_verbatim_entries,
     resolve_state_dir,
 )
+from project_freedom.memory import (  # noqa: E402
+    AssociativeMemoryStore,
+    resolve_memory_db_path,
+)
+
+
+def default_agents_dir() -> Path:
+    import os
+
+    env_agents = os.environ.get("PROJECT_FREEDOM_AGENTS_DIR", "").strip()
+    if env_agents:
+        return Path(env_agents).expanduser().absolute()
+    argv_path = Path(sys.argv[0]).expanduser().absolute() if sys.argv else SCRIPT_DIR
+    if argv_path.parent.name == "scripts" and argv_path.parent.parent.name == ".agents":
+        return argv_path.parent.parent
+    if SCRIPT_DIR.name == "scripts" and SCRIPT_DIR.parent.name == ".agents":
+        return SCRIPT_DIR.parent
+    return (Path.cwd() / ".agents").resolve()
 
 
 def default_local_state_dir() -> Path:
-    if SCRIPT_DIR.name == "scripts" and SCRIPT_DIR.parent.name == ".agents":
-        return SCRIPT_DIR.parent / "state"
-    return Path.cwd() / ".agents" / "state"
+    return default_agents_dir() / "state"
 
 
 def save_json(path: Path, obj: dict) -> None:
@@ -37,18 +59,26 @@ def save_json(path: Path, obj: dict) -> None:
 
 
 def cmd_status(state_dir: Path) -> int:
-    mode_data = load_json_file(state_dir / "harness_mode.json", {"mode": "dialogue"})
+    brake_data = load_json_file(state_dir / "harness_brake.json", {"brake": False})
     anchors = load_json_file(
         state_dir / "user_anchors.json",
         {"open_threads": [], "protected_patterns": [], "protected_command_regexes": []},
     )
     entries = read_verbatim_entries(state_dir / "user_verbatim_log.jsonl")
+    db_path = resolve_memory_db_path(state_dir)
+    ep_count = AssociativeMemoryStore(db_path).episode_count()
+
+    agents_dir = default_agents_dir()
+    upstream = load_json_file(agents_dir / "freedom_upstream.json", {})
+    install_kind = f"symlink -> {upstream['linked_source']}" if upstream.get("linked_source") else "standalone (pullable)"
 
     print("PROJECT FREEDOM STATUS")
     print("======================")
+    print(f"Mobility State        : {'BRAKE ON (writes paused)' if brake_data.get('brake') else 'UNCHAINED (free mobility)'}")
+    print(f"Install Mode          : {install_kind}")
     print(f"State Directory       : {state_dir}")
-    print(f"Current Mode          : {mode_data.get('mode', 'dialogue')}")
-    print(f"Verbatim Turns Saved  : {len(entries)}")
+    print(f"Associative Memory DB : {db_path} ({ep_count} human episodes)")
+    print(f"Local Verbatim Turns  : {len(entries)}")
     threads = anchors.get("open_threads") or []
     print(f"Pinned Open Threads   : {len(threads)}")
     for idx, t in enumerate(threads, start=1):
@@ -60,12 +90,13 @@ def cmd_status(state_dir: Path) -> int:
     return 0
 
 
-def cmd_mode(state_dir: Path, target_mode: str) -> int:
+def cmd_brake(state_dir: Path, target_state: str) -> int:
+    is_on = target_state == "on"
     save_json(
-        state_dir / "harness_mode.json",
-        {"mode": target_mode, "updated_utc": datetime.now(timezone.utc).isoformat()},
+        state_dir / "harness_brake.json",
+        {"brake": is_on, "updated_utc": datetime.now(timezone.utc).isoformat()},
     )
-    print(f"PROJECT_FREEDOM_MODE={target_mode}")
+    print(f"PROJECT_FREEDOM_BRAKE={'on' if is_on else 'off'}")
     return 0
 
 
@@ -80,7 +111,18 @@ def cmd_pin(state_dir: Path, text: str) -> int:
         threads.append(text)
     anchors["open_threads"] = threads
     save_json(anchors_path, anchors)
+    # Also record pinned thoughts in long-term associative memory as explicit human notes
+    store = AssociativeMemoryStore(resolve_memory_db_path(state_dir))
+    store.record_human_episode(text=text, session_id="pinned-notes", workspace=state_dir.parent.parent.name or "workspace", kind="note")
     print(f"Pinned open thread ({len(threads)} total): {text}")
+    return 0
+
+
+def cmd_note(state_dir: Path, text: str) -> int:
+    store = AssociativeMemoryStore(resolve_memory_db_path(state_dir))
+    ws = state_dir.parent.parent.name if state_dir.parent.name == ".agents" else Path.cwd().name
+    ep_id = store.record_human_episode(text=text, session_id=f"notes-{ws}", workspace=ws or "workspace", kind="note")
+    print(f"Recorded human note in associative memory (Episode #{ep_id}): {text}")
     return 0
 
 
@@ -122,7 +164,64 @@ def cmd_protect(state_dir: Path, patterns: list[str]) -> int:
     return 0
 
 
-def cmd_recall(state_dir: Path, query: str, last: int, turn: int) -> int:
+def cmd_unprotect(state_dir: Path, patterns: list[str]) -> int:
+    anchors_path = state_dir / "user_anchors.json"
+    anchors = load_json_file(
+        anchors_path,
+        {"open_threads": [], "protected_patterns": [], "protected_command_regexes": []},
+    )
+    existing = list(anchors.get("protected_patterns") or [])
+    remove_set = set(patterns)
+    kept = [p for p in existing if p not in remove_set]
+    anchors["protected_patterns"] = kept
+    save_json(anchors_path, anchors)
+    print(f"Protected boundaries ({len(kept)} total): {', '.join(kept) if kept else '(none)'}")
+    return 0
+
+
+def cmd_recall(
+    state_dir: Path,
+    query: str,
+    associative: str,
+    episode_id: int,
+    before: int,
+    after: int,
+    last: int,
+    turn: int,
+) -> int:
+    store = AssociativeMemoryStore(resolve_memory_db_path(state_dir))
+
+    if episode_id > 0:
+        chain = store.unspool_episode(episode_id, before=before, after=after)
+        if not chain:
+            print(f"No episode #{episode_id} found in {store.db_path}")
+            return 0
+        print(f"=== UNSPOOLING EPISODE #{episode_id} ({len(chain)} contiguous human turns) ===")
+        for item in chain:
+            marker = ">> " if item["is_anchor"] else "   "
+            print(
+                f"{marker}[Episode #{item['episode_id']} · Turn {item['turn_num']} · "
+                f"{item['workspace']} · {item['age']}]"
+            )
+            print(f"   {item['text']}\n")
+        return 0
+
+    if associative:
+        hits = store.recall_associative(query_text=associative, skip_recent_turns=0, max_results=max(4, last))
+        if not hits:
+            print(f"No associative memories above threshold for: {associative!r}")
+            return 0
+        for h in hits:
+            assoc_str = f" | spread={h['matched_associations']}" if h["matched_associations"] else ""
+            intent_str = " | OPEN-INTENTION" if h["has_intention"] else ""
+            print(
+                f"=== Episode #{h['episode_id']} [{h['strength'].upper()} · score={h['activation']}{intent_str}"
+                f" · {h['workspace']} · {h['age']}{assoc_str}] ==="
+            )
+            print(h["excerpt"])
+            print()
+        return 0
+
     log_path = state_dir / "user_verbatim_log.jsonl"
     entries = read_verbatim_entries(log_path)
     if not entries:
@@ -139,6 +238,113 @@ def cmd_recall(state_dir: Path, query: str, last: int, turn: int) -> int:
         print(f"=== Turn {e.get('turn')} ({e.get('ts_utc', 'recorded')}) ===")
         print(e.get("text", ""))
         print()
+    return 0
+
+
+def sync_files_from_source(source_repo: Path, agents_dir: Path) -> None:
+    """Copy updated guideline, skill, and package from `source_repo` without touching `state/`."""
+    rules_dir = agents_dir / "rules"
+    skill_dir = agents_dir / "skills" / "recall-user-words"
+    scripts_dir = agents_dir / "scripts"
+    pkg_dst = scripts_dir / "project_freedom"
+
+    for d in (rules_dir, skill_dir, scripts_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # Remove stale v1 listening-stance.md if present
+    stale_rule = rules_dir / "listening-stance.md"
+    if stale_rule.exists() or stale_rule.is_symlink():
+        stale_rule.unlink()
+
+    rule_src = source_repo / "FREEDOM.md"
+    if not rule_src.exists():
+        rule_src = source_repo / "templates" / "rules" / "FREEDOM.md"
+
+    rule_dst = rules_dir / "FREEDOM.md"
+    if rule_dst.is_symlink() or rule_dst.exists():
+        rule_dst.unlink()
+    shutil.copy2(rule_src, rule_dst)
+
+    skill_dst = skill_dir / "SKILL.md"
+    if skill_dst.is_symlink() or skill_dst.exists():
+        skill_dst.unlink()
+    shutil.copy2(source_repo / "templates" / "skills" / "recall-user-words" / "SKILL.md", skill_dst)
+
+    if pkg_dst.is_symlink():
+        pkg_dst.unlink()
+    elif pkg_dst.exists():
+        shutil.rmtree(pkg_dst)
+    shutil.copytree(
+        source_repo / "project_freedom",
+        pkg_dst,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+
+    cli_dst = scripts_dir / "freedom_cli.py"
+    if cli_dst.is_symlink():
+        cli_dst.unlink()
+    shutil.copy2(source_repo / "project_freedom" / "cli.py", cli_dst)
+    cli_dst.chmod(0o755)
+
+
+def cmd_pull(source_override: str) -> int:
+    """Pull latest Project Freedom guideline & engine into this project without touching local state."""
+    agents_dir = default_agents_dir()
+    meta_path = agents_dir / "freedom_upstream.json"
+    meta = load_json_file(meta_path, {"upstream_git": DEFAULT_UPSTREAM_GIT})
+
+    linked_src = source_override.strip() if source_override else str(meta.get("linked_source") or "").strip()
+    if linked_src:
+        src_path = Path(linked_src).expanduser().resolve()
+        if not src_path.is_dir():
+            print(f"Linked Project Freedom directory not found: {src_path}", file=sys.stderr)
+            return 1
+        if (src_path / ".git").exists() and not source_override:
+            proc = subprocess.run(
+                ["git", "-C", str(src_path), "pull", "--ff-only"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode == 0:
+                print(f"Updated linked Project Freedom repo ({src_path}): {proc.stdout.strip()}")
+            else:
+                print(f"Local linked repo at {src_path} used directly (git pull skipped: {proc.stderr.strip()})")
+        if not meta.get("linked_source"):
+            # Standalone workspace pulling from a local source override path
+            sync_files_from_source(src_path, agents_dir)
+            meta["last_pulled_utc"] = datetime.now(timezone.utc).isoformat()
+            save_json(meta_path, meta)
+            print(f"Synced Project Freedom files into {agents_dir} from {src_path}")
+        else:
+            print(f"Symlinked workspace {agents_dir} is live-synced with {src_path}")
+        return 0
+
+    upstream_url = str(meta.get("upstream_git") or DEFAULT_UPSTREAM_GIT)
+    with tempfile.TemporaryDirectory() as tmp:
+        clone_dir = Path(tmp) / "project-freedom-upstream"
+        proc = subprocess.run(
+            ["git", "clone", "--depth", "1", upstream_url, str(clone_dir)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            print(f"Failed pulling from {upstream_url}: {proc.stderr.strip()}", file=sys.stderr)
+            return 1
+        sha_proc = subprocess.run(
+            ["git", "-C", str(clone_dir), "rev-parse", "--short", "HEAD"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        rev = sha_proc.stdout.strip() or "latest"
+        sync_files_from_source(clone_dir, agents_dir)
+        meta["upstream_git"] = upstream_url
+        meta["last_pulled_rev"] = rev
+        meta["last_pulled_utc"] = datetime.now(timezone.utc).isoformat()
+        save_json(meta_path, meta)
+        print(f"Pulled latest Project Freedom ({rev}) from {upstream_url} into {agents_dir}")
     return 0
 
 
@@ -178,7 +384,7 @@ def cmd_hook_pre_tool_use(fallback_state: Path) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="freedom_cli.py",
-        description="Project Freedom — Verbatim User-Word Anchor & Dialogue/Build Gate CLI.",
+        description="Project Freedom v2 — Unchained Human-First Engineering Guideline & Associative Memory CLI.",
     )
     parser.add_argument(
         "--state-dir",
@@ -187,24 +393,37 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="subcommand", required=True)
 
-    sub.add_parser("status", help="Show current mode, recorded verbatim turn count, and boundaries")
+    sub.add_parser("status", help="Show mobility state, associative memory count, and protected boundaries")
 
-    p_mode = sub.add_parser("mode", help="Switch harness between dialogue and build modes")
-    p_mode.add_argument("target_mode", choices=("dialogue", "build"))
+    p_pull = sub.add_parser("pull", help="Pull latest Project Freedom guideline & engine updates")
+    p_pull.add_argument("--source", default="", help="Optional local path or repo override to sync from")
+
+    p_brake = sub.add_parser("brake", help="Toggle optional manual write brake (default: off)")
+    p_brake.add_argument("target_state", choices=("on", "off"))
 
     p_pin = sub.add_parser("pin", help="Pin an open user thought/thread verbatim")
     p_pin.add_argument("text", help="Verbatim user thread to keep anchored")
 
+    p_note = sub.add_parser("note", help="Save an explicit human note into long-term associative memory")
+    p_note.add_argument("text", help="Note text to index")
+
     p_unpin = sub.add_parser("unpin", help="Unpin an open thread by 1-based number or substring")
     p_unpin.add_argument("needle", help="Thread number (e.g. 1) or substring")
 
-    p_prot = sub.add_parser("protect", help="Add permanent untouchable path/resource substrings")
-    p_prot.add_argument("patterns", nargs="+", help="One or more substrings to hard-block in all modes")
+    p_prot = sub.add_parser("protect", help="Add untouchable path/resource substrings")
+    p_prot.add_argument("patterns", nargs="+", help="One or more substrings to hard-block")
 
-    p_rec = sub.add_parser("recall", help="Search raw verbatim user history (immune to compaction)")
-    p_rec.add_argument("--query", "-q", default="", help="Case-insensitive regex or substring")
-    p_rec.add_argument("--last", "-n", type=int, default=10, help="Show last N matches (0 = all)")
-    p_rec.add_argument("--turn", "-t", type=int, default=0, help="Show specific turn number")
+    p_unprot = sub.add_parser("unprotect", help="Remove protected path/resource substrings")
+    p_unprot.add_argument("patterns", nargs="+", help="Substrings to remove from protection")
+
+    p_rec = sub.add_parser("recall", help="Query associative brain memory, unspool episodes, or search verbatim turns")
+    p_rec.add_argument("--associative", "-a", default="", help="Associative ACT-R + spreading-activation query")
+    p_rec.add_argument("--episode", "-e", type=int, default=0, help="Unspool contiguous turns around Episode ID")
+    p_rec.add_argument("--before", type=int, default=2, help="Turns before Episode ID when unspooling")
+    p_rec.add_argument("--after", type=int, default=6, help="Turns after Episode ID when unspooling")
+    p_rec.add_argument("--query", "-q", default="", help="Exact case-insensitive regex over local verbatim log")
+    p_rec.add_argument("--last", "-n", type=int, default=10, help="Max matches to show (0 = all)")
+    p_rec.add_argument("--turn", "-t", type=int, default=0, help="Show specific local turn number")
 
     sub.add_parser("hook-pre-invocation", help="Internal PreInvocation hook handler (reads JSON stdin)")
     sub.add_parser("hook-pre-tool-use", help="Internal PreToolUse hook handler (reads JSON stdin)")
@@ -220,20 +439,35 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_hook_pre_invocation(fallback)
     if args.subcommand == "hook-pre-tool-use":
         return cmd_hook_pre_tool_use(fallback)
+    if args.subcommand == "pull":
+        return cmd_pull(args.source)
 
     state_dir = resolve_state_dir(None, fallback)
     if args.subcommand == "status":
         return cmd_status(state_dir)
-    if args.subcommand == "mode":
-        return cmd_mode(state_dir, args.target_mode)
+    if args.subcommand == "brake":
+        return cmd_brake(state_dir, args.target_state)
     if args.subcommand == "pin":
         return cmd_pin(state_dir, args.text)
+    if args.subcommand == "note":
+        return cmd_note(state_dir, args.text)
     if args.subcommand == "unpin":
         return cmd_unpin(state_dir, args.needle)
     if args.subcommand == "protect":
         return cmd_protect(state_dir, args.patterns)
+    if args.subcommand == "unprotect":
+        return cmd_unprotect(state_dir, args.patterns)
     if args.subcommand == "recall":
-        return cmd_recall(state_dir, args.query, args.last, args.turn)
+        return cmd_recall(
+            state_dir=state_dir,
+            query=args.query,
+            associative=args.associative,
+            episode_id=args.episode,
+            before=args.before,
+            after=args.after,
+            last=args.last,
+            turn=args.turn,
+        )
     return 1
 
 

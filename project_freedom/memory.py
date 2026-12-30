@@ -158,8 +158,10 @@ def resolve_memory_db_path(state_dir: Path) -> Path:
 
 
 def stem_token(tok: str) -> str:
-    """Lightweight inflection normalizer aligned with SQLite FTS5 `porter unicode61`."""
+    """Lightweight inflection & version-suffix normalizer aligned with SQLite FTS5 `porter unicode61`."""
     w = tok.lower().strip("_")
+    # Unify attached version digits (`gemma4` <-> `gemma`, `mainframe2` <-> `mainframe`)
+    w = re.sub(r"^([a-z]{4,})\d+$", r"\1", w)
     if w.endswith("adian") and len(w) >= 7:
         return w[:-5] + "ada"
     if w.endswith("ies") and len(w) >= 5:
@@ -668,6 +670,11 @@ class AssociativeMemoryStore:
                     clean_t = re.sub(r"[^a-z0-9_]", "", t)
                     if len(clean_t) >= 3:
                         safe_fts_terms.append(f'"{clean_t}"')
+                    base_alpha = re.sub(r"^([a-z]{4,})\d+$", r"\1", clean_t)
+                    if base_alpha != clean_t and len(base_alpha) >= 4:
+                        q_base = f'"{base_alpha}"'
+                        if q_base not in safe_fts_terms:
+                            safe_fts_terms.append(q_base)
 
                 if safe_fts_terms:
                     fts_expr = " OR ".join(safe_fts_terms)
@@ -696,9 +703,15 @@ class AssociativeMemoryStore:
                         clean_t = re.sub(r"[^a-z0-9_]", "", t)
                         if len(clean_t) < 3:
                             continue
+                        base_alpha = re.sub(r"^([a-z]{4,})\d+$", r"\1", clean_t)
+                        df_expr = (
+                            f'"{clean_t}" OR "{base_alpha}"'
+                            if base_alpha != clean_t
+                            else f'"{clean_t}"'
+                        )
                         df_row = con.execute(
                             "SELECT COUNT(*) AS c FROM episodes_fts WHERE episodes_fts MATCH ?",
-                            (f'"{clean_t}"',),
+                            (df_expr,),
                         ).fetchone()
                         df = int(df_row["c"]) if df_row else 0
                         term_df[t] = df

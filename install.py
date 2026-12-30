@@ -85,7 +85,7 @@ def install_to_target(
             "PreInvocation": [
                 {
                     "type": "command",
-                    "command": "python3 ./scripts/freedom_cli.py hook-pre-invocation",
+                    "command": "python3 ./.agents/scripts/freedom_cli.py hook-pre-invocation",
                     "timeout": 5,
                 }
             ]
@@ -97,7 +97,7 @@ def install_to_target(
                     "hooks": [
                         {
                             "type": "command",
-                            "command": "python3 ./scripts/freedom_cli.py hook-pre-tool-use",
+                            "command": "python3 ./.agents/scripts/freedom_cli.py hook-pre-tool-use",
                             "timeout": 5,
                         }
                     ],

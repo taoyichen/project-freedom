@@ -40,8 +40,8 @@ STOPWORDS: frozenset[str] = frozenset(
         "all", "also", "always", "am", "an", "and", "answer", "any", "anything", "approved",
         "are", "aren", "around", "as", "ask", "asked", "asking", "at", "back", "basically",
         "be", "because", "been", "before", "being", "below", "better", "between", "bit",
-        "both", "build", "building", "but", "by", "called", "can", "cannot", "change",
-        "changed", "changes", "check", "checked", "checking", "clear", "clarity", "come",
+        "both", "build", "building", "but", "by", "called", "can", "cannot", "case", "cases",
+        "change", "changed", "changes", "check", "checked", "checking", "clear", "clarity", "come",
         "could", "decide", "decided", "did", "didn", "different", "discuss", "discussion",
         "do", "does", "doesn", "doing", "don", "done", "down", "during", "each", "earlier",
         "either", "else", "even", "ever", "every", "everything", "example", "feel", "feels",
@@ -56,19 +56,20 @@ STOPWORDS: frozenset[str] = frozenset(
         "not", "notice", "noticed", "now", "of", "off", "okay", "old", "on", "once", "one",
         "only", "or", "other", "our", "ours", "out", "over", "own", "part", "parts", "people",
         "pick", "picking", "plan", "planning", "point", "points", "pretty", "proceed",
-        "problem", "problems", "put", "question", "questions", "quite", "read", "really",
-        "right", "run", "running", "said", "same", "say", "saying", "see", "seem", "seems",
-        "sense", "set", "setting", "shit", "should", "side", "since", "so", "solve", "solved",
-        "solution", "solutions", "some", "something", "sometimes", "spin", "stage", "start",
-        "started", "starting", "still", "stuff", "such", "sure", "take", "talk", "talked",
-        "talking", "tell", "than", "that", "the", "their", "them", "then", "there", "these",
-        "they", "thing", "things", "think", "thinking", "this", "those", "though", "through",
-        "time", "to", "today", "told", "tonight", "too", "try", "trying", "turn", "two",
-        "under", "understand", "unlock", "until", "up", "us", "use", "used", "using", "very",
-        "wait", "want", "wanted", "wants", "was", "way", "ways", "we", "well", "were", "what",
-        "whatever", "when", "where", "whether", "which", "while", "who", "why", "will", "with",
-        "without", "work", "working", "works", "would", "write", "writing", "written", "yeah",
-        "yes", "yet", "you", "your", "yours",
+        "problem", "problems", "project", "projects", "put", "question", "questions", "quite",
+        "read", "really", "right", "run", "running", "said", "same", "say", "saying", "see",
+        "seem", "seems", "sense", "set", "setting", "shit", "should", "side", "since", "so",
+        "solve", "solved", "solution", "solutions", "some", "something", "sometimes", "spin",
+        "stage", "start", "started", "starting", "still", "stuff", "such", "sure", "system",
+        "systems", "take", "talk", "talked", "talking", "tell", "term", "terms", "than", "that",
+        "the", "their", "them", "then", "there", "these", "they", "thing", "things", "think",
+        "thinking", "this", "those", "though", "through", "time", "to", "today", "told",
+        "tonight", "too", "try", "trying", "turn", "two", "under", "understand", "unlock",
+        "until", "up", "us", "use", "used", "using", "very", "wait", "want", "wanted", "wants",
+        "was", "way", "ways", "we", "well", "were", "what", "whatever", "when", "where",
+        "whether", "which", "while", "who", "why", "will", "with", "without", "work",
+        "working", "works", "would", "write", "writing", "written", "yeah", "yes", "yet",
+        "you", "your", "yours",
     }
 )
 
@@ -549,7 +550,7 @@ class AssociativeMemoryStore:
         skip_recent_turns: int = 2,
         now_epoch: float | None = None,
         max_results: int = 4,
-        token_budget: int = 320,
+        token_budget: int = 420,
     ) -> list[dict[str, Any]]:
         """Recall human episodes grounded in manual conversation physics (returned oldest -> newest)."""
         cleaned_query = query_text.strip()
@@ -668,10 +669,14 @@ class AssociativeMemoryStore:
                 safe_fts_terms: list[str] = []
                 for t in all_search_terms:
                     clean_t = re.sub(r"[^a-z0-9_]", "", t)
+                    base_alpha = re.sub(r"^([a-z]{4,})\d+$", r"\1", clean_t)
                     if len(clean_t) >= 3:
                         safe_fts_terms.append(f'"{clean_t}"')
-                    base_alpha = re.sub(r"^([a-z]{4,})\d+$", r"\1", clean_t)
-                    if base_alpha != clean_t and len(base_alpha) >= 4:
+                    if len(base_alpha) >= 5 and base_alpha.isalpha():
+                        q_pref = f'"{base_alpha}"*'
+                        if q_pref not in safe_fts_terms:
+                            safe_fts_terms.append(q_pref)
+                    elif base_alpha != clean_t and len(base_alpha) >= 4:
                         q_base = f'"{base_alpha}"'
                         if q_base not in safe_fts_terms:
                             safe_fts_terms.append(q_base)
@@ -704,11 +709,12 @@ class AssociativeMemoryStore:
                         if len(clean_t) < 3:
                             continue
                         base_alpha = re.sub(r"^([a-z]{4,})\d+$", r"\1", clean_t)
-                        df_expr = (
-                            f'"{clean_t}" OR "{base_alpha}"'
-                            if base_alpha != clean_t
-                            else f'"{clean_t}"'
-                        )
+                        if len(base_alpha) >= 5 and base_alpha.isalpha():
+                            df_expr = f'"{clean_t}" OR "{base_alpha}"*'
+                        elif base_alpha != clean_t:
+                            df_expr = f'"{clean_t}" OR "{base_alpha}"'
+                        else:
+                            df_expr = f'"{clean_t}"'
                         df_row = con.execute(
                             "SELECT COUNT(*) AS c FROM episodes_fts WHERE episodes_fts MATCH ?",
                             (df_expr,),
@@ -797,7 +803,11 @@ class AssociativeMemoryStore:
                         pivot_boost = (
                             0.85 if (int(r["is_pivot"]) and len(matched_direct) >= 1) else 0.0
                         )
-                        note_boost = 0.55 if str(r["kind"]) == "note" else 0.0
+                        note_boost = (
+                            1.40
+                            if (str(r["kind"]) == "note" and len(matched_direct) >= 1)
+                            else (0.55 if str(r["kind"]) == "note" else 0.0)
+                        )
 
                         activation = (
                             resonance
@@ -815,6 +825,7 @@ class AssociativeMemoryStore:
                         is_vivid = activation >= self.VIVID_THRESHOLD and (
                             len(covered_sources) >= 2
                             or coverage_ratio >= 0.33
+                            or str(r["kind"]) == "note"
                             or (
                                 len(matched_direct) >= 1
                                 and (
@@ -867,21 +878,36 @@ class AssociativeMemoryStore:
 
             selected: list[dict[str, Any]] = []
             used_tokens = 0
-            covered_windows: list[tuple[str, int]] = []
+            covered_windows: list[tuple[str, int, frozenset[str]]] = []
 
             for item in ranked:
                 if len(selected) >= max_results:
                     break
                 sess = item["session_id"]
                 tnum = item["turn_num"]
-                # Keep adjacent turns separate ONLY if the neighbor is an explicit pivot; otherwise collapse +/-1
-                if not item["is_pivot"] and any(
-                    s == sess and abs(tnum - tn) <= 1 for (s, tn) in covered_windows
-                ):
-                    continue
+                item_direct = frozenset(stem_token(t) for t in item["matched_direct"])
+                is_note = item["kind"] == "note"
+
+                # Keep adjacent turns separate ONLY if the neighbor is an explicit pivot or note;
+                # also collapse <=4-turn bursts in the same session when they cover no new direct terms!
+                if not is_note:
+                    if not item["is_pivot"] and any(
+                        s == sess and abs(tnum - tn) <= 1 for (s, tn, _d) in covered_windows
+                    ):
+                        continue
+                    if item_direct and any(
+                        s == sess and abs(tnum - tn) <= 4 and item_direct.issubset(prev_d)
+                        for (s, tn, prev_d) in covered_windows
+                    ):
+                        continue
 
                 focus_set = set(item["matched_direct"]) | set(item["matched_spread_terms"])
-                if item["strength"] == "vivid":
+                if is_note:
+                    note_char_cap = min(650, max(180, (token_budget - 16) * 4))
+                    excerpt = extract_salient_excerpt(
+                        item["raw_text"], focus_terms=focus_set, max_sentences=8, max_chars=note_char_cap
+                    )
+                elif item["strength"] == "vivid":
                     next_row = con.execute(
                         "SELECT text FROM episodes WHERE session_id = ? AND turn_num = ? AND salience >= 0.35 LIMIT 1",
                         (sess, tnum + 1),
@@ -899,10 +925,13 @@ class AssociativeMemoryStore:
 
                 est_tokens = max(12, len(excerpt) // 4 + 16)
                 if selected and (used_tokens + est_tokens > token_budget):
+                    fallback_chars = 480 if is_note else 200
+                    fallback_sents = 6 if is_note else 2
                     excerpt = extract_salient_excerpt(
-                        item["raw_text"], focus_terms=focus_set, max_sentences=2, max_chars=200
+                        item["raw_text"], focus_terms=focus_set, max_sentences=fallback_sents, max_chars=fallback_chars
                     )
-                    item["strength"] = "faint"
+                    if not is_note:
+                        item["strength"] = "faint"
                     est_tokens = max(12, len(excerpt) // 4 + 14)
                     if used_tokens + est_tokens > token_budget:
                         continue
@@ -910,7 +939,7 @@ class AssociativeMemoryStore:
                 item["excerpt"] = excerpt
                 selected.append(item)
                 used_tokens += est_tokens
-                covered_windows.append((sess, tnum))
+                covered_windows.append((sess, tnum, item_direct))
 
                 if item["strength"] == "vivid":
                     con.execute(
@@ -975,3 +1004,53 @@ class AssociativeMemoryStore:
                 }
                 for r in rows
             ]
+
+    def search_episodes(
+        self,
+        query: str = "",
+        last: int = 10,
+        turn: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Search verbatim human episodes in SQLite chronologically (for `recall --query` / `--last`)."""
+        with self._connect() as con:
+            if turn > 0:
+                rows = con.execute(
+                    """
+                    SELECT id, ts_epoch, ts_utc, session_id, workspace, turn_num, kind, text
+                    FROM episodes
+                    WHERE turn_num = ?
+                    ORDER BY ts_epoch ASC, id ASC
+                    """,
+                    (turn,),
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    """
+                    SELECT id, ts_epoch, ts_utc, session_id, workspace, turn_num, kind, text
+                    FROM episodes
+                    ORDER BY ts_epoch ASC, id ASC
+                    """
+                ).fetchall()
+
+        rx = re.compile(query, re.IGNORECASE) if query else None
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            txt = str(r["text"])
+            if rx and not rx.search(txt):
+                continue
+            results.append(
+                {
+                    "episode_id": int(r["id"]),
+                    "turn": int(r["turn_num"]),
+                    "ts_epoch": float(r["ts_epoch"]),
+                    "ts_utc": str(r["ts_utc"]),
+                    "session_id": str(r["session_id"]),
+                    "workspace": str(r["workspace"]),
+                    "kind": str(r["kind"]),
+                    "text": txt,
+                }
+            )
+        if last > 0:
+            results = results[-last:]
+        return results
+

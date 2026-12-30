@@ -498,6 +498,121 @@ class ProjectFreedomV2Tests(unittest.TestCase):
             self.assertIn("Anthropic", pub_hits[0]["excerpt"])
             self.assertIn("recruiters", pub_hits[0]["excerpt"])
 
+    def test_unified_state_dir_absolute_hooks_ingest_bidirectional_fts_and_inprocess_api(self) -> None:
+        from project_freedom import record_and_recall_turn
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ws = tmp_path / "workspace"
+            ws.mkdir()
+            artifact_dir = tmp_path / "artifact_brain_dir"
+            artifact_dir.mkdir()
+
+            agents_dir = install_to_target(ws, link=False)
+            cli_path = agents_dir / "scripts" / "freedom_cli.py"
+            state_dir = agents_dir / "state"
+            db_path = tmp_path / "shared_memory.db"
+            env = {k: v for k, v in os.environ.items() if k != "PROJECT_FREEDOM_STATE_DIR"}
+            env["PROJECT_FREEDOM_MEMORY_DB"] = str(db_path)
+
+            # 1. hooks.json uses absolute freedom_cli.py path so CWD changes to sub-repos never break hooks
+            hooks_cfg = json.loads((agents_dir / "hooks.json").read_text(encoding="utf-8"))
+            pre_inv_cmd = hooks_cfg["project-freedom-memory-anchor"]["PreInvocation"][0]["command"]
+            self.assertIn(str(cli_path), pre_inv_cmd)
+
+            # 2. CLI `protect` writes to .agents/state, AND hook-pre-tool-use WITH artifactDirectoryPath
+            #    enforces that exact fence (no split-brain into artifactDirectoryPath/scratch!)
+            subprocess.run(
+                [sys.executable, str(cli_path), "protect", "sacred-prod-vm"],
+                check=True,
+                capture_output=True,
+                text=True,
+                cwd=str(tmp_path),  # Run from outside workspace CWD!
+                env=env,
+            )
+            hook_tool_proc = subprocess.run(
+                [sys.executable, str(cli_path), "hook-pre-tool-use"],
+                input=json.dumps(
+                    {
+                        "artifactDirectoryPath": str(artifact_dir),
+                        "toolCall": {"name": "run_command", "args": {"CommandLine": "ssh sacred-prod-vm"}},
+                    }
+                ),
+                check=True,
+                capture_output=True,
+                text=True,
+                cwd=str(tmp_path),
+                env=env,
+            )
+            self.assertEqual(json.loads(hook_tool_proc.stdout)["decision"], "deny")
+
+            # 3. `ingest` backfills human JSONL turns while rejecting assistant/AI role entries
+            backfill_jsonl = tmp_path / "history.jsonl"
+            backfill_jsonl.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "turn": 1,
+                                "role": "user",
+                                "text": "Chat data must be saved directly to Google Drive, never the GCP virtual machine. Browser connects directly to Gemma4 pods without going through the control plane, and sensitive secrets go from Mainframe2 to pods in RAM.",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "turn": 2,
+                                "role": "assistant",
+                                "text": "AI hallucinated summary mentioning fake-ai-only-token-xyz.",
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            ing_proc = subprocess.run(
+                [sys.executable, str(cli_path), "ingest", str(backfill_jsonl)],
+                check=True,
+                capture_output=True,
+                text=True,
+                cwd=str(tmp_path),
+                env=env,
+            )
+            self.assertIn("Ingested 1 new human episode", ing_proc.stdout)
+
+            # 4. `recall --query` finds episodes in memory.db even from a fresh workspace state dir, and never indexes AI output
+            fresh_state = tmp_path / "fresh_state"
+            fresh_state.mkdir()
+            rec_q = subprocess.run(
+                [sys.executable, str(cli_path), "--state-dir", str(fresh_state), "recall", "--query", "Google Drive"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertIn("Google Drive", rec_q.stdout)
+            rec_ai = subprocess.run(
+                [sys.executable, str(cli_path), "--state-dir", str(fresh_state), "recall", "--query", "fake-ai-only-token-xyz"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertIn("No matching verbatim human turns", rec_ai.stdout)
+
+            # 5. Bidirectional version-token FTS5 matching ("Gemma 4" & "Mainframe" match "Gemma4" & "Mainframe2")
+            #    AND in-process `record_and_recall_turn()` API for self-hosted Open WebUI Filter.inlet!
+            res = record_and_recall_turn(
+                user_text="Where are we on the Gemma 4 and Mainframe setup?",
+                session_id="owui-chat-1",
+                workspace="freedom-harness",
+                state_dir=fresh_state,
+                memory_db_path=db_path,
+            )
+            self.assertGreaterEqual(len(res["recalls"]), 1)
+            self.assertIn("Google Drive", res["formatted_block"])
+            self.assertIn("without going through the control plane", res["formatted_block"])
+
     def test_zero_personal_paths_or_secrets_in_tracked_files(self) -> None:
         forbidden_leaks = (
             "/home/antigravity",
@@ -518,3 +633,4 @@ class ProjectFreedomV2Tests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

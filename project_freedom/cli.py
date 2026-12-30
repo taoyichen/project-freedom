@@ -223,21 +223,137 @@ def cmd_recall(
         return 0
 
     log_path = state_dir / "user_verbatim_log.jsonl"
-    entries = read_verbatim_entries(log_path)
-    if not entries:
-        print(f"No verbatim user messages recorded yet in {log_path}")
+    local_entries = read_verbatim_entries(log_path)
+    db_entries = store.search_episodes(query=query, last=0, turn=turn)
+
+    merged: list[dict] = []
+    seen_texts: set[str] = set()
+    for dbe in db_entries:
+        txt = str(dbe.get("text", "")).strip()
+        if txt and txt not in seen_texts:
+            seen_texts.add(txt)
+            merged.append(
+                {
+                    "episode_id": dbe["episode_id"],
+                    "turn": dbe["turn"],
+                    "ts_utc": dbe["ts_utc"],
+                    "workspace": dbe["workspace"],
+                    "text": txt,
+                }
+            )
+
+    rx = re.compile(query, re.IGNORECASE) if query else None
+    for le in local_entries:
+        txt = str(le.get("text", "")).strip()
+        if not txt or txt in seen_texts:
+            continue
+        if turn > 0 and int(le.get("turn", 0)) != turn:
+            continue
+        if rx and not rx.search(txt):
+            continue
+        seen_texts.add(txt)
+        merged.append(
+            {
+                "episode_id": None,
+                "turn": le.get("turn"),
+                "ts_utc": le.get("ts_utc", "recorded"),
+                "workspace": le.get("workspace", "local"),
+                "text": txt,
+            }
+        )
+
+    if not merged:
+        print(f"No matching verbatim human turns in {store.db_path} or {log_path}")
         return 0
-    if turn > 0:
-        entries = [e for e in entries if int(e.get("turn", 0)) == turn]
-    elif query:
-        rx = re.compile(query, re.IGNORECASE)
-        entries = [e for e in entries if rx.search(str(e.get("text", "")))]
     if last > 0:
-        entries = entries[-last:]
-    for e in entries:
-        print(f"=== Turn {e.get('turn')} ({e.get('ts_utc', 'recorded')}) ===")
+        merged = merged[-last:]
+    for e in merged:
+        ep_tag = f"Episode #{e['episode_id']} · " if e.get("episode_id") else ""
+        ws_tag = f" · {e['workspace']}" if e.get("workspace") else ""
+        print(f"=== {ep_tag}Turn {e.get('turn')} ({e.get('ts_utc', 'recorded')}{ws_tag}) ===")
         print(e.get("text", ""))
         print()
+    return 0
+
+
+def cmd_ingest(state_dir: Path, source_file: str, workspace: str, session_id: str) -> int:
+    """Backfill pre-install verbatim human logs (.jsonl) or foundational human notes (.txt/.md)."""
+    src = Path(source_file).expanduser().resolve()
+    if not src.is_file():
+        print(f"Ingest file not found: {src}", file=sys.stderr)
+        return 1
+
+    eff_ws = workspace.strip() or (
+        state_dir.parent.parent.name if state_dir.parent.name == ".agents" else Path.cwd().name or "workspace"
+    )
+    eff_sess = session_id.strip() or f"ingest-{src.stem}"
+    store = AssociativeMemoryStore(resolve_memory_db_path(state_dir))
+    log_path = state_dir / "user_verbatim_log.jsonl"
+    existing = read_verbatim_entries(log_path)
+    existing_texts = {str(e.get("text", "")).strip() for e in existing}
+    existing_db_texts = {str(e.get("text", "")).strip() for e in store.search_episodes(last=0)}
+    next_turn = max((int(e.get("turn", 0)) for e in existing), default=0)
+
+    raw_text = src.read_text(encoding="utf-8", errors="replace")
+    candidates: list[tuple[int, str, str, str, str]] = []
+    if src.suffix.lower() == ".jsonl":
+        for line in raw_text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            role = str(obj.get("role") or obj.get("sender") or obj.get("kind") or "user").lower()
+            if role not in ("user", "human", "note"):
+                continue
+            txt = str(obj.get("text") or obj.get("content") or obj.get("lastUserInput") or "").strip()
+            if txt:
+                t_num = int(obj.get("turn") or 0)
+                s_id = str(obj.get("session_id") or eff_sess)
+                w_id = str(obj.get("workspace") or eff_ws)
+                kind = "note" if role == "note" else "user"
+                candidates.append((t_num, s_id, w_id, kind, txt))
+    else:
+        for block in re.split(r"\n\s*\n+", raw_text):
+            cleaned = block.strip()
+            if cleaned and not cleaned.startswith("#"):
+                candidates.append((0, eff_sess, eff_ws, "note", cleaned))
+
+    ingested_db = 0
+    ingested_log = 0
+    with log_path.open("a", encoding="utf-8") as fh:
+        for t_num, s_id, w_id, kind, txt in candidates:
+            if txt not in existing_db_texts:
+                store.record_human_episode(
+                    text=txt,
+                    session_id=s_id,
+                    workspace=w_id,
+                    turn_num=t_num,
+                    kind=kind,
+                )
+                existing_db_texts.add(txt)
+                ingested_db += 1
+            if txt not in existing_texts:
+                next_turn = t_num if t_num > next_turn else (next_turn + 1)
+                entry = {
+                    "turn": next_turn,
+                    "ts_utc": datetime.now(timezone.utc).isoformat(),
+                    "session_id": s_id,
+                    "workspace": w_id,
+                    "text": txt,
+                }
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                existing_texts.add(txt)
+                ingested_log += 1
+
+    print(
+        f"Ingested {ingested_db} new human episode(s) into {store.db_path} "
+        f"(and {ingested_log} into {log_path}) from {src}"
+    )
     return 0
 
 
@@ -265,10 +381,22 @@ def sync_files_from_source(source_repo: Path, agents_dir: Path) -> None:
         rule_dst.unlink()
     shutil.copy2(rule_src, rule_dst)
 
+    skill_src = source_repo / "templates" / "skills" / "recall-user-words" / "SKILL.md"
     skill_dst = skill_dir / "SKILL.md"
     if skill_dst.is_symlink() or skill_dst.exists():
         skill_dst.unlink()
-    shutil.copy2(source_repo / "templates" / "skills" / "recall-user-words" / "SKILL.md", skill_dst)
+    shutil.copy2(skill_src, skill_dst)
+
+    try:
+        home_dir = Path.home().resolve()
+    except Exception:
+        home_dir = None
+    if home_dir is not None and agents_dir.parent.resolve() == home_dir:
+        g_skill = home_dir / ".gemini" / "skills" / "recall-user-words" / "SKILL.md"
+        if g_skill.parent.is_dir():
+            if g_skill.is_symlink() or g_skill.exists():
+                g_skill.unlink()
+            shutil.copy2(skill_src, g_skill)
 
     if pkg_dst.is_symlink():
         pkg_dst.unlink()
@@ -407,6 +535,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_note = sub.add_parser("note", help="Save an explicit human note into long-term associative memory")
     p_note.add_argument("text", help="Note text to index")
 
+    p_ing = sub.add_parser("ingest", help="Backfill pre-install verbatim human logs (.jsonl) or notes (.txt/.md)")
+    p_ing.add_argument("source_file", help="Path to .jsonl verbatim log or .txt/.md human notes")
+    p_ing.add_argument("--workspace", default="", help="Workspace label override")
+    p_ing.add_argument("--session", default="", help="Session ID override")
+
     p_unpin = sub.add_parser("unpin", help="Unpin an open thread by 1-based number or substring")
     p_unpin.add_argument("needle", help="Thread number (e.g. 1) or substring")
 
@@ -421,9 +554,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--episode", "-e", type=int, default=0, help="Unspool contiguous turns around Episode ID")
     p_rec.add_argument("--before", type=int, default=2, help="Turns before Episode ID when unspooling")
     p_rec.add_argument("--after", type=int, default=6, help="Turns after Episode ID when unspooling")
-    p_rec.add_argument("--query", "-q", default="", help="Exact case-insensitive regex over local verbatim log")
+    p_rec.add_argument("--query", "-q", default="", help="Exact case-insensitive regex over human memory & local log")
     p_rec.add_argument("--last", "-n", type=int, default=10, help="Max matches to show (0 = all)")
-    p_rec.add_argument("--turn", "-t", type=int, default=0, help="Show specific local turn number")
+    p_rec.add_argument("--turn", "-t", type=int, default=0, help="Show specific turn number")
 
     sub.add_parser("hook-pre-invocation", help="Internal PreInvocation hook handler (reads JSON stdin)")
     sub.add_parser("hook-pre-tool-use", help="Internal PreToolUse hook handler (reads JSON stdin)")
@@ -451,6 +584,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_pin(state_dir, args.text)
     if args.subcommand == "note":
         return cmd_note(state_dir, args.text)
+    if args.subcommand == "ingest":
+        return cmd_ingest(state_dir, args.source_file, args.workspace, args.session)
     if args.subcommand == "unpin":
         return cmd_unpin(state_dir, args.needle)
     if args.subcommand == "protect":

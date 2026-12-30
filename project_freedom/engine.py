@@ -26,10 +26,15 @@ DESTRUCTIVE_FILE_CMD_RE = re.compile(
 
 
 def resolve_state_dir(payload: dict[str, Any] | None = None, fallback_dir: Path | None = None) -> Path:
-    """Resolve state directory without hardcoded machine paths."""
+    """Resolve state directory consistently across both CLI calls and lifecycle hooks."""
     env_dir = os.environ.get("PROJECT_FREEDOM_STATE_DIR", "").strip()
     if env_dir:
         p = Path(env_dir).expanduser().resolve()
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    if fallback_dir is not None:
+        p = fallback_dir.expanduser().resolve()
         p.mkdir(parents=True, exist_ok=True)
         return p
 
@@ -39,11 +44,6 @@ def resolve_state_dir(payload: dict[str, Any] | None = None, fallback_dir: Path 
             p = Path(artifact_dir).expanduser().resolve() / "scratch"
             p.mkdir(parents=True, exist_ok=True)
             return p
-
-    if fallback_dir is not None:
-        p = fallback_dir.expanduser().resolve()
-        p.mkdir(parents=True, exist_ok=True)
-        return p
 
     p = (Path.cwd() / ".agents" / "state").resolve()
     p.mkdir(parents=True, exist_ok=True)
@@ -156,6 +156,73 @@ def format_associative_block(recalls: list[dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def record_and_recall_turn(
+    user_text: str,
+    session_id: str = "default",
+    workspace: str = "workspace",
+    state_dir: Path | None = None,
+    memory_db_path: Path | None = None,
+    skip_recent_turns: int = 2,
+    max_results: int = 4,
+    token_budget: int = 420,
+) -> dict[str, Any]:
+    """In-process turn handler for self-hosted harnesses (e.g. Open WebUI Filter.inlet) & hooks.
+
+    Queries associative human memory BEFORE recording `user_text` (preventing self-echo),
+    appends `user_text` idempotently to both `user_verbatim_log.jsonl` and `memory.db`,
+    and returns recalls + formatted system block (`<= token_budget`).
+    """
+    cleaned = (user_text or "").strip()
+    eff_state_dir = resolve_state_dir(None, state_dir)
+    log_path = eff_state_dir / "user_verbatim_log.jsonl"
+    existing = read_verbatim_entries(log_path)
+
+    next_turn = max((int(e.get("turn", 0)) for e in existing), default=0)
+    if cleaned and (not existing or existing[-1].get("text") != cleaned):
+        next_turn += 1
+        entry = {
+            "turn": next_turn,
+            "ts_utc": datetime.now(timezone.utc).isoformat(),
+            "session_id": session_id,
+            "workspace": workspace,
+            "text": cleaned,
+        }
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        existing.append(entry)
+
+    db_path = memory_db_path or resolve_memory_db_path(eff_state_dir)
+    recalls: list[dict[str, Any]] = []
+    episode_id: int | None = None
+    try:
+        store = AssociativeMemoryStore(db_path)
+        if cleaned:
+            recalls = store.recall_associative(
+                query_text=cleaned,
+                current_session_id=session_id,
+                skip_recent_turns=skip_recent_turns,
+                max_results=max_results,
+                token_budget=token_budget,
+            )
+            episode_id = store.record_human_episode(
+                text=cleaned,
+                session_id=session_id,
+                workspace=workspace,
+                turn_num=next_turn,
+                kind="user",
+            )
+    except Exception:
+        recalls = []
+
+    return {
+        "episode_id": episode_id,
+        "turn": next_turn,
+        "recalls": recalls,
+        "formatted_block": format_associative_block(recalls),
+        "existing_entries": existing,
+    }
+
+
 def handle_pre_invocation(
     payload: dict[str, Any],
     state_dir: Path,
@@ -166,7 +233,6 @@ def handle_pre_invocation(
     if invocation_num != 0:
         return {}
 
-    log_path = state_dir / "user_verbatim_log.jsonl"
     brake_data = load_json_file(state_dir / "harness_brake.json", {"brake": False})
     anchors_data = load_json_file(
         state_dir / "user_anchors.json",
@@ -175,42 +241,16 @@ def handle_pre_invocation(
 
     session_id, workspace = infer_session_and_workspace(payload, state_dir)
     last_user_input = (payload.get("lastUserInput") or "").strip()
-    existing = read_verbatim_entries(log_path)
-
-    next_turn = max((int(e.get("turn", 0)) for e in existing), default=0)
-    if last_user_input and (not existing or existing[-1].get("text") != last_user_input):
-        next_turn += 1
-        entry = {
-            "turn": next_turn,
-            "ts_utc": datetime.now(timezone.utc).isoformat(),
-            "session_id": session_id,
-            "workspace": workspace,
-            "text": last_user_input,
-        }
-        with log_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        existing.append(entry)
-
-    db_path = memory_db_path or resolve_memory_db_path(state_dir)
-    recalls: list[dict[str, Any]] = []
-    try:
-        store = AssociativeMemoryStore(db_path)
-        if last_user_input:
-            # Query associative long-term memory BEFORE recording the current turn so current turn doesn't self-match
-            recalls = store.recall_associative(
-                query_text=last_user_input,
-                current_session_id=session_id,
-                skip_recent_turns=2,
-            )
-            store.record_human_episode(
-                text=last_user_input,
-                session_id=session_id,
-                workspace=workspace,
-                turn_num=next_turn,
-                kind="user",
-            )
-    except Exception:
-        recalls = []
+    turn_res = record_and_recall_turn(
+        user_text=last_user_input,
+        session_id=session_id,
+        workspace=workspace,
+        state_dir=state_dir,
+        memory_db_path=memory_db_path,
+        skip_recent_turns=2,
+    )
+    existing = turn_res["existing_entries"]
+    recalls = turn_res["recalls"]
 
     mobility_label = "brake=ON (writes paused)" if brake_data.get("brake") else "UNCHAINED (free mobility)"
     open_threads = anchors_data.get("open_threads") or []

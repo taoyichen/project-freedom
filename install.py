@@ -80,12 +80,13 @@ def install_to_target(
         shutil.copy2(cli_src, scripts_dir / "freedom_cli.py")
         (scripts_dir / "freedom_cli.py").chmod(0o755)
 
+    cli_script = agents_dir / "scripts" / "freedom_cli.py"
     hooks_cfg = {
         "project-freedom-memory-anchor": {
             "PreInvocation": [
                 {
                     "type": "command",
-                    "command": "python3 ./.agents/scripts/freedom_cli.py hook-pre-invocation",
+                    "command": f'python3 "{cli_script}" hook-pre-invocation',
                     "timeout": 5,
                 }
             ]
@@ -97,7 +98,7 @@ def install_to_target(
                     "hooks": [
                         {
                             "type": "command",
-                            "command": "python3 ./.agents/scripts/freedom_cli.py hook-pre-tool-use",
+                            "command": f'python3 "{cli_script}" hook-pre-tool-use',
                             "timeout": 5,
                         }
                     ],
@@ -106,6 +107,41 @@ def install_to_target(
         },
     }
     (agents_dir / "hooks.json").write_text(json.dumps(hooks_cfg, indent=2) + "\n", encoding="utf-8")
+
+    # When installing into user's home directory, also sync global ~/.gemini/config & ~/.gemini/skills
+    # so stale v1 skill files never shadow v2 and sub-repository CWD shifts keep global hooks active.
+    try:
+        home_dir = Path.home().resolve()
+    except Exception:
+        home_dir = None
+    if home_dir is not None and target_workspace == home_dir:
+        gemini_dir = home_dir / ".gemini"
+        if (gemini_dir / "skills").is_dir():
+            g_skill_dir = gemini_dir / "skills" / "recall-user-words"
+            g_skill_dir.mkdir(parents=True, exist_ok=True)
+            _remove_existing(g_skill_dir / "SKILL.md")
+            if link:
+                (g_skill_dir / "SKILL.md").symlink_to(skill_src)
+            else:
+                shutil.copy2(skill_src, g_skill_dir / "SKILL.md")
+        if (gemini_dir / "config").is_dir():
+            g_cfg = gemini_dir / "config"
+            g_hooks_path = g_cfg / "hooks.json"
+            merged_hooks: dict = {}
+            if g_hooks_path.is_file():
+                try:
+                    loaded = json.loads(g_hooks_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        merged_hooks = loaded
+                except Exception:
+                    merged_hooks = {}
+            merged_hooks.update(hooks_cfg)
+            g_hooks_path.write_text(json.dumps(merged_hooks, indent=2) + "\n", encoding="utf-8")
+            _remove_existing(g_cfg / "GEMINI.md")
+            if link:
+                (g_cfg / "GEMINI.md").symlink_to(rule_src)
+            else:
+                shutil.copy2(rule_src, g_cfg / "GEMINI.md")
 
     # Never let private verbatim logs or associative SQLite databases leak into Git
     (agents_dir / ".gitignore").write_text("state/\n*.db\n*.db-wal\n*.db-shm\n__pycache__/\n*.pyc\n", encoding="utf-8")

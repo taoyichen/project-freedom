@@ -550,13 +550,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_unprot.add_argument("patterns", nargs="+", help="Substrings to remove from protection")
 
     p_rec = sub.add_parser("recall", help="Query associative brain memory, unspool episodes, or search verbatim turns")
-    p_rec.add_argument("--associative", "-a", default="", help="Associative ACT-R + spreading-activation query")
+    p_rec.add_argument("--associative", "-a", default="", help="Human-style memory query")
     p_rec.add_argument("--episode", "-e", type=int, default=0, help="Unspool contiguous turns around Episode ID")
     p_rec.add_argument("--before", type=int, default=2, help="Turns before Episode ID when unspooling")
     p_rec.add_argument("--after", type=int, default=6, help="Turns after Episode ID when unspooling")
     p_rec.add_argument("--query", "-q", default="", help="Exact case-insensitive regex over human memory & local log")
     p_rec.add_argument("--last", "-n", type=int, default=10, help="Max matches to show (0 = all)")
     p_rec.add_argument("--turn", "-t", type=int, default=0, help="Show specific turn number")
+
+    p_chk = sub.add_parser("check-copy", help="Scan READMEs and descriptions for academic/machine jargon (@taoy_net voice linter)")
+    p_chk.add_argument("paths", nargs="*", help="Files or repo directories to audit")
+    p_chk.add_argument("--desc", default="", help="Optional GitHub repo description string to audit")
+
+    p_foot = sub.add_parser("sales-footer", help="Print the standard @taoy_net human-language Anti-Anthropic + Hire/Sponsor footer")
+    p_foot.add_argument("--title", default="this project", help="Human title of the repository")
 
     sub.add_parser("hook-pre-invocation", help="Internal PreInvocation hook handler (reads JSON stdin)")
     sub.add_parser("hook-pre-tool-use", help="Internal PreToolUse hook handler (reads JSON stdin)")
@@ -574,6 +581,25 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_hook_pre_tool_use(fallback)
     if args.subcommand == "pull":
         return cmd_pull(args.source)
+    if args.subcommand == "sales-footer":
+        from project_freedom.human_voice import render_human_sales_footer
+
+        print(render_human_sales_footer(args.title))
+        return 0
+    if args.subcommand == "check-copy":
+        from project_freedom.human_voice import audit_copy_paths
+
+        targets = [Path(p).expanduser().resolve() for p in args.paths]
+        findings = audit_copy_paths(targets, extra_description=args.desc)
+        if not findings:
+            print("HUMAN_COPY_OK (0 academic/machine jargon hits)")
+            return 0
+        for item in findings:
+            print(
+                f"[JARGON] {item['label']}:{item['line']} matched {item['matched']!r} "
+                f"-> try plain words: {item['suggestion']} | {item['context']}"
+            )
+        return 1
 
     state_dir = resolve_state_dir(None, fallback)
     if args.subcommand == "status":

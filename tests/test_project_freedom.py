@@ -613,6 +613,23 @@ class ProjectFreedomV2Tests(unittest.TestCase):
             self.assertIn("Google Drive", res["formatted_block"])
             self.assertIn("without going through the control plane", res["formatted_block"])
 
+    def test_human_voice_copy_checker_and_manual_probe_rule(self) -> None:
+        from project_freedom.human_voice import audit_copy_text, render_human_sales_footer
+
+        freedom_txt = (REPO_ROOT / "FREEDOM.md").read_text(encoding="utf-8")
+        self.assertIn("build ONLY the smallest manual tool or probe", freedom_txt)
+        self.assertEqual(audit_copy_text(freedom_txt, "FREEDOM.md"), [])
+
+        readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertEqual(audit_copy_text(readme_txt, "README.md"), [])
+
+        bad_hits = audit_copy_text("Our telecom-grade ACT-R spreading activation fixes sycophancy.", "bad.md")
+        self.assertGreaterEqual(len(bad_hits), 3)
+
+        footer = render_human_sales_footer("Project Freedom")
+        self.assertIn("@taoy_net", footer)
+        self.assertEqual(audit_copy_text(footer, "footer"), [])
+
     def test_zero_personal_paths_or_secrets_in_tracked_files(self) -> None:
         forbidden_leaks = (
             "/home/antigravity",

@@ -40,6 +40,15 @@ BANNED_JARGON: dict[str, str] = {
     r"\bhydration\b": "loading into RAM",
     r"\barbitrage\b": "shortcut",
     r"\bpedagogical\b": "teaching",
+    r"\bglass-box\b": "open, editable",
+    r"\bbijection\b": "exact two-way match",
+    r"\bsemilattice\b": "conflict-free merge",
+    r"\babadi-lamport\b": "strict layer boundary",
+    r"\bshannon bit\w*\b": "exact data size",
+    r"\bab initio\b": "from day one",
+    r"\bdisgorgement\b": "paying back every dollar made",
+    r"\bzero-ddl\b": "zero database table changes",
+    r"\bbidirectional lens\w*\b": "two-way version translator",
 }
 
 _FENCED_CODE_RE = re.compile(r"```.*?```", flags=re.DOTALL)

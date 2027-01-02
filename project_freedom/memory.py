@@ -1,30 +1,21 @@
 #!/usr/bin/env python3
-"""Human-grounded associative long-term memory for Project Freedom (100% Python stdlib + SQLite FTS5).
+"""Human-grounded associative long-term memory for Project Freedom (100% Python stdlib + SQLite).
 
-Grounded directly by manual walkthrough of real 80+ turn multi-project engineering conversations:
-1. Human-Only Ground Truth: Indexes ONLY verbatim user messages and explicit human notes—never AI outputs—
-   eliminating hallucination feedback loops.
-2. Zero-Bit Operational Turn Filtering: Short pure approvals ("Yes, go ahead and build", "Approved")
-   inject 0 recalls when spoken and never crowd out substantive domain episodes later.
-3. Decision Salience & Course-Correction (`LATEST-PIVOT`) Awareness:
-   - High-density specification turns ("never", "must", "ban", "off", numbered/bulleted rules) outrank
-     passing 1-word mentions even on 1-noun topic switches ("Let's spin up Gemma now" -> Turn 50 Flash
-     Attention OFF + loading profiles).
-   - Explicit reversals/course-corrections ("instead of", "doing it all wrong", "better way to do it",
-     "full stop", "uninstall") are flagged `is_pivot=1`, boosted when their subject returns, and rendered
-     chronologically (`oldest -> newest`) with a `LATEST-PIVOT` badge so older overturned ideas never win.
-4. Roadmap / Parked-Stack Recall (`is_roadmap`):
-   - Multi-step sequence turns ("first X, then move back to Y, then Z", "still need to think through X
-     while you work on Y") surface automatically on navigation questions ("What's next?", "Where were we?")
-     even when zero domain nouns appear in the prompt.
-5. Cross-Episode 1-Hop Spreading Activation + Zeigarnik Open Intentions + ACT-R Decay/Reinforcement:
-   - Append-only ACT-R activation (zero manual `forget`/GC) + 8-term sliding-window concept graph +
-     multi-paragraph salient verbatim sentence extraction (never cutting off paragraph 3–4 directives),
-     strictly capped within `<= 320` working-memory tokens.
+Distilled via iterative Heuristic Learning trials over real 100+ turn multi-project transcripts:
+1. Human-Only Ground Truth: Indexes ONLY verbatim user words and explicit human notes—never AI outputs.
+2. Dirichlet-Smoothed Self-Information (`-log p_hat`): Replaces brittle 235-word stopword blacklists with
+   corpus probability shrinkage + word-level Dice 3-gram matching for phonetic/voice-to-text slips and `$18` numbers.
+3. Local Sentence-Proximity Pairwise Synergy (`sent_dist <= 2`): Rewards concepts expressed together in one
+   thought rather than accidental word collisions 5 paragraphs apart in 1,000-word mega-turns.
+4. Self-Echo-Subtracted Correlation Reranker: Combines cross-episode (`df >= 2`, `via not in matched_q`) PPMI
+   1-hop bridges, Peak-#1 rare-context cosine correlation, and substantive dialog-turn continuity.
+5. Submodular Set-Cover Selection & Excerpting: Greedily covers every distinct rare query fact across both
+   top-K episodes and multi-paragraph verbatim excerpts within a tight working-memory token budget.
 """
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import math
 import os
@@ -34,124 +25,83 @@ import sqlite3
 import time
 from typing import Any
 
-STOPWORDS: frozenset[str] = frozenset(
+# Closed-class English syntactic function words only (articles, pronouns, prepositions, auxiliaries).
+_SYNTAX_GLUE: frozenset[str] = frozenset(
     {
-        "about", "above", "actually", "add", "added", "adding", "after", "again", "against",
-        "all", "also", "always", "am", "an", "and", "answer", "any", "anything", "approved",
-        "are", "aren", "around", "as", "ask", "asked", "asking", "at", "back", "basically",
-        "be", "because", "been", "before", "being", "below", "better", "between", "bit",
-        "both", "build", "building", "but", "by", "called", "can", "cannot", "case", "cases",
-        "change", "changed", "changes", "check", "checked", "checking", "choose", "choosing", "chosen",
-        "clear", "clarity", "come",
-        "could", "decide", "decided", "did", "didn", "different", "discuss", "discussion",
-        "do", "does", "doesn", "doing", "don", "done", "down", "during", "each", "earlier",
-        "either", "else", "even", "ever", "every", "everything", "example", "expect", "expected",
-        "feel", "feels",
-        "figure", "figured", "find", "first", "fix", "fixed", "fixing", "for", "from", "frankly",
-        "fuck", "fucked", "fucking", "further", "general",
-        "get", "getting", "give", "go", "going", "good", "got", "had", "handle", "has",
-        "have", "having", "he", "hello", "help", "her", "here", "hers", "him", "his", "how",
-        "however", "idea", "ideas", "if", "in", "instead", "into", "is", "isn", "it", "its",
-        "just", "keep", "kind", "know", "let", "lets", "like", "list", "literally", "look",
-        "looking", "looks", "lot", "make", "makes", "making", "many", "may", "maybe", "me",
-        "mean", "means", "mega", "might", "mode", "more", "morning", "most", "move", "moved", "much",
-        "must", "my", "myself", "need", "needed", "needs", "never", "new", "next", "no", "nor",
-        "not", "notice", "noticed", "now", "of", "off", "okay", "old", "on", "once", "one",
-        "only", "or", "other", "our", "ours", "out", "over", "own", "part", "parts", "people",
-        "pick", "picking", "plan", "planning", "point", "points", "pretty", "probably", "proceed",
-        "put", "question", "questions", "quite",
-        "read", "really", "right", "run", "running", "said", "same", "say", "saying", "see",
-        "seem", "seems", "sense", "set", "setting", "shit", "should", "side", "since", "so",
-        "some", "something", "sometimes", "speak", "speaking", "spin", "spoke",
-        "start", "started", "starting", "still", "stuff", "such", "sure",
-        "take", "talk", "talked", "talking", "technically", "tell", "term", "terms", "than", "that",
-        "the", "their", "them", "then", "there", "these", "they", "thing", "things", "think",
-        "thinking", "this", "those", "though", "through", "time", "to", "today", "told",
-        "tonight", "too", "try", "trying", "turn", "two", "under", "unlock",
-        "until", "up", "us", "use", "used", "using", "very", "wait", "want", "wanted", "wants",
-        "was", "way", "ways", "we", "well", "were", "what", "whatever", "when", "where",
-        "whether", "which", "while", "who", "why", "will", "with", "without", "work",
-        "working", "works", "would", "yeah", "yes", "yet",
-        "you", "your", "yours",
+        "a", "about", "above", "across", "after", "again", "all", "also", "am", "an", "and",
+        "any", "are", "aren", "as", "at", "be", "because", "been", "before", "being", "below",
+        "between", "both", "but", "by", "can", "cannot", "could", "did", "didn", "do", "doe",
+        "does", "doesn", "doing", "don", "done", "during", "each", "either", "else", "even",
+        "ever", "every", "few", "for", "from", "further", "get", "gets", "getting", "got",
+        "had", "has", "have", "having", "he", "her", "here", "hers", "him", "his", "how",
+        "however", "i", "if", "in", "into", "is", "isn", "it", "its", "just", "let", "lets",
+        "like", "make", "makes", "making", "many", "may", "me", "might", "more", "most",
+        "much", "my", "myself", "no", "nor", "not", "now", "of", "ok", "okay", "on", "once",
+        "one", "only", "or", "other", "our", "ours", "out", "over", "own", "really", "same",
+        "she", "should", "since", "so", "some", "still", "such", "take", "than", "that",
+        "the", "their", "them", "then", "there", "these", "they", "this", "those", "though",
+        "through", "to", "too", "under", "until", "up", "us", "use", "used", "using", "very",
+        "want", "wants", "was", "way", "we", "well", "were", "what", "whatever", "when",
+        "where", "whether", "which", "while", "who", "why", "will", "with", "within",
+        "without", "would", "yeah", "yes", "yet", "you", "your", "yours",
     }
 )
 
-_NO_MENT_STRIP: frozenset[str] = frozenset(
+_APPROVAL_WORDS: frozenset[str] = frozenset(
     {
-        "argument", "complement", "department", "document", "element",
-        "environment", "experiment", "government", "implement", "instrument",
-        "parliament", "segment", "statement", "supplement",
+        "ahead", "all", "approved", "build", "check", "checking", "course", "do", "done",
+        "fine", "for", "go", "going", "good", "great", "hand", "it", "let", "lets", "lock",
+        "looks", "make", "makes", "mode", "move", "now", "ok", "okay", "on", "proceed",
+        "right", "sense", "sounds", "start", "steady", "sure", "that", "unlock", "works",
+        "yeah", "yep", "yes",
     }
+)
+_NAV_SCAFFOLD_WORDS: frozenset[str] = _APPROVAL_WORDS | frozenset(
+    {"back", "list", "next", "park", "parked", "previous", "todo", "were", "what", "whats", "where"}
 )
 
 PROSPECTIVE_INTENTION_RE = re.compile(
-    r"\b("
-    r"don'?t\s+forget|remember\s+to|remind\s+me|forgot\s+to|forgot\s+about|"
+    r"\b(don'?t\s+forget|remember\s+to|remind\s+me|forgot\s+to|forgot\s+about|"
     r"todo|to-do|later\s+we|next\s+time|after\s+we|when\s+we\s+finish|"
-    r"make\s+sure\s+we|still\s+need\s+to|let'?s\s+come\s+back|hold\s+off\s+on"
-    r")\b",
+    r"make\s+sure\s+we|still\s+need\s+to|let'?s\s+come\s+back|hold\s+off\s+on)\b",
     re.IGNORECASE,
 )
-
 PIVOT_CORRECTION_RE = re.compile(
-    r"\b("
-    r"doing\s+it\s+all\s+wrong|full\s+stop|that'?s\s+not\s+how\s+we|ban\s+that|"
-    r"better\s+way\s+to\s+do\s+it|instead\s+of\s+(?:building|asking|doing|writing|pulling|letting|us\s+imagining)|"
+    r"\b(doing\s+it\s+all\s+wrong|full\s+stop|that'?s\s+not\s+how\s+we|ban\s+that|"
+    r"better\s+way\s+to\s+do\s+it|instead\s+of\s+(?:building|asking|doing|writing|pulling|letting|us\s+imagining|the\s+reverse|trying)|"
     r"uninstall\b|throw\s+out|do\s+not\s+copy|never\s+ever\s+try\s+to\s+copy|"
     r"lay\s+down\s+its\s+restrictions|start\s+the\s+tracking\s+first|by\s+hand\s+first|"
-    r"reroll\s+completely|delete\s+every\s+single\s+line|pause\s+your\s+implementations"
-    r")\b",
+    r"reroll\s+completely|delete\s+every\s+single\s+line|pause\s+your\s+implementations|"
+    r"did\s+not\s+correct\s+you|is\s+not\s+accurate|still\s+not\s+human)\b",
     re.IGNORECASE,
 )
-
 ROADMAP_SEQUENCE_RE = re.compile(
-    r"("
-    r"\bthen\s+while\b.{1,80}\bwe\s+move\s+back\b|"
-    r"\bfirst\b.{1,90}\bthen\s+we\s+move\b|"
+    r"(\bthen\s+while\b.{1,80}\bwe\s+move\s+back\b|\bfirst\b.{1,90}\bthen\s+we\s+move\b|"
     r"\bstill\s+need\s+to\s+think\s+through\b.{1,60}\bwhile\s+you\b|"
-    r"\bhold\s+off\s+on\b.{1,50}\buntil\b|"
-    r"\bfirst\s+priority\s+between\s+us\b"
-    r")",
+    r"\bhold\s+off\s+on\b.{1,50}\buntil\b|\bfirst\s+priority\s+between\s+us\b)",
     re.IGNORECASE | re.DOTALL,
 )
-
 NAVIGATION_QUERY_RE = re.compile(
-    r"\b("
-    r"what'?s\s+next|what\s+is\s+next|where\s+were\s+we|what\s+now|"
+    r"\b(what'?s\s+next|what\s+is\s+next|where\s+were\s+we|what\s+now|"
     r"go\s+back\s+to\s+our|move\s+back\s+to|back\s+to\s+our\s+previous|"
-    r"next\s+on\s+our\s+list|what\s+did\s+we\s+park"
-    r")\b",
+    r"next\s+on\s+our\s+list|what\s+did\s+we\s+park)\b",
     re.IGNORECASE,
 )
-
 DIRECTIVE_SIGNAL_RE = re.compile(
-    r"(\b(?:never|must|ban|banned|against|disallow\w*|strictly|always|default|only|prefer|"
-    r"accessibility|blind|deaf|disabled|legal\s+contract|anthropic|recruiters|hire|"
-    r"send\s+us\s+money|collaborators|flash\s+attention|excel|parallels|utc)\b|"
-    r"(?:^|\s)(?:\d+\.|-\s)|\$\d+)",
+    r"(\b(?:never|must|ban|banned|against|disallow\w*|strictly|always|default|only|prefer)\b|(?:^|\s)(?:\d+\.|-\s)|\$\d+)",
     re.IGNORECASE,
 )
-
-PURE_APPROVAL_RE = re.compile(
-    r"^\s*(?:yes|yeah|okay|ok|good|approved|go\s+ahead|unlock|proceed|move|steady\s+on\s+course)"
-    r"[\s,.;:!a-z0-9-]{0,65}$",
-    re.IGNORECASE,
-)
-
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
-# Match SQLite FTS5 unicode61 boundaries (hyphen splits compound words identically to spaces)
-TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{2,30}")
+RAW_TOKEN_RE = re.compile(r"\$?[A-Za-z0-9][A-Za-z0-9_]{0,30}")
 
 
 def resolve_memory_db_path(state_dir: Path | str) -> Path:
-    """Resolve SQLite memory DB path."""
     state_dir = Path(state_dir)
     explicit = os.environ.get("PROJECT_FREEDOM_MEMORY_DB", "").strip()
     if explicit:
         p = Path(explicit).expanduser().resolve()
         p.parent.mkdir(parents=True, exist_ok=True)
         return p
-
     state_str = str(state_dir.resolve())
     is_repo_agents_state = state_dir.name == "state" and state_dir.parent.name == ".agents"
     if (
@@ -162,7 +112,6 @@ def resolve_memory_db_path(state_dir: Path | str) -> Path:
     ):
         state_dir.mkdir(parents=True, exist_ok=True)
         return state_dir / "memory.db"
-
     try:
         global_dir = (Path.home() / ".project-freedom").resolve()
         global_dir.mkdir(parents=True, exist_ok=True)
@@ -173,49 +122,32 @@ def resolve_memory_db_path(state_dir: Path | str) -> Path:
 
 
 def stem_token(tok: str) -> str:
-    """Lightweight inflection, derivation & version-suffix normalizer aligned with SQLite FTS5."""
-    w = tok.lower().strip("_")
-    # Unify attached version digits (`gemma4` <-> `gemma`, `mainframe2` <-> `mainframe`)
+    w = tok.lower().lstrip("$").strip("_")
+    if not w or w.isdigit():
+        return w
     w = re.sub(r"^([a-z]{4,})\d+$", r"\1", w)
+    if w in _SYNTAX_GLUE:
+        return w
     if w.endswith("ies") and len(w) >= 5:
         w = w[:-3] + "y"
-    elif w.endswith("es") and len(w) >= 5 and (
-        w[-4:-2] in ("ch", "sh", "ss", "zz") or w.endswith("xes")
-    ):
+    elif w.endswith("es") and len(w) >= 5 and (w[-4:-2] in ("ch", "sh", "ss", "zz") or w.endswith("xes")):
         w = w[:-2]
-    elif w.endswith("s") and len(w) >= 5 and not w.endswith(("ss", "us", "is")):
+    elif w.endswith("s") and len(w) >= 4 and not w.endswith(("ss", "us", "is", "as")):
         w = w[:-1]
-
     if w in ("surgery", "surgical", "surgeon"):
         return "surg"
-    if w.endswith("adian") and len(w) >= 7:
-        return w[:-5] + "ada"
-    if w.endswith("mentation") and len(w) >= 11:
-        return w[:-5]
-    if w.endswith("tional") and len(w) >= 8:
-        w = w[:-2]
-    if w.endswith("ship") and len(w) >= 7:
-        return w[:-4]
-    if w.endswith("ical") and len(w) >= 7:
-        return w[:-4]
-    if w.endswith("ial") and len(w) >= 7:
-        return w[:-3]
-    if w.endswith(("tion", "sion")) and len(w) >= 7:
-        return w[:-3]
-    if w.endswith("ment") and len(w) >= 8 and w not in _NO_MENT_STRIP:
-        w = w[:-4]
-    if w.endswith("ness") and len(w) >= 7:
-        return w[:-4]
+    for suf, cut, min_len in (
+        ("mentation", 5, 11), ("tional", 2, 8), ("ship", 4, 7), ("ical", 4, 7),
+        ("ial", 3, 7), ("tion", 3, 7), ("sion", 3, 7), ("ness", 4, 7),
+    ):
+        if w.endswith(suf) and len(w) >= min_len:
+            return w[:-cut]
     if w.endswith("ing") and len(w) >= 6:
-        base = w[:-3]
-        if len(base) >= 4 and base[-1] == base[-2]:
-            base = base[:-1]
-        return base
+        b = w[:-3]
+        return b[:-1] if (len(b) >= 4 and b[-1] == b[-2]) else b
     if w.endswith("ed") and len(w) >= 5:
-        base = w[:-2]
-        if len(base) >= 4 and base[-1] == base[-2]:
-            base = base[:-1]
-        return base
+        b = w[:-2]
+        return b[:-1] if (len(b) >= 4 and b[-1] == b[-2]) else b
     if w.endswith("y") and len(w) >= 6 and w[-2] not in "aeiou":
         return w[:-1]
     if (w.endswith("e") and len(w) >= 6 and not w.endswith(("ee", "le", "se", "te"))) or (
@@ -225,181 +157,34 @@ def stem_token(tok: str) -> str:
     return w
 
 
-def extract_distinctive_terms(text: str, max_terms: int = 0) -> list[str]:
-    """Extract unique distinctive surface terms (deduplicated by stem) in appearance order."""
-    seen: list[str] = []
-    seen_stems: set[str] = set()
-    for match in TOKEN_RE.finditer(text.lower()):
-        tok = match.group(0).strip("_")
-        if len(tok) < 3 or tok in STOPWORDS or tok.isdigit():
-            continue
-        st = stem_token(tok)
-        if st in STOPWORDS:
-            continue
-        if st not in seen_stems:
-            seen_stems.add(st)
-            seen.append(tok)
-            if max_terms > 0 and len(seen) >= max_terms:
-                break
-    return seen
-
-
-def extract_sliding_stream_terms(text: str, max_tokens: int = 260) -> list[str]:
-    """Extract ordered stream of distinctive surface terms across all paragraphs."""
-    stream: list[str] = []
-    for match in TOKEN_RE.finditer(text.lower()):
-        tok = match.group(0).strip("_")
-        if len(tok) < 3 or tok in STOPWORDS or tok.isdigit():
-            continue
-        st = stem_token(tok)
-        if st in STOPWORDS:
-            continue
-        if stream and stem_token(stream[-1]) == st:
-            continue
-        stream.append(tok)
-        if len(stream) >= max_tokens:
-            break
-    return stream
-
-
-def detect_prospective_intention(text: str) -> bool:
-    return bool(PROSPECTIVE_INTENTION_RE.search(text))
-
-
-def detect_pivot_correction(text: str) -> bool:
-    return bool(PIVOT_CORRECTION_RE.search(text))
-
-
-def detect_roadmap_sequence(text: str) -> bool:
-    return bool(ROADMAP_SEQUENCE_RE.search(text))
-
-
-def compute_episode_salience(text: str, kind: str = "user") -> float:
-    """Measure how much durable specification/constraint signal a human turn carries (`0.05 .. 2.4`)."""
-    cleaned = text.strip()
-    if kind == "note":
-        return 1.8
-    terms = extract_distinctive_terms(cleaned)
-    if len(cleaned) <= 75 and PURE_APPROVAL_RE.match(cleaned) and len(terms) <= 2:
-        return 0.08
-    if len(terms) == 0:
-        return 0.05
-    directive_hits = len(DIRECTIVE_SIGNAL_RE.findall(cleaned))
-    term_richness = min(1.0, len(terms) / 14.0)
-    score = 0.25 + 0.75 * term_richness + min(1.25, 0.22 * directive_hits)
-    if detect_pivot_correction(cleaned):
-        score += 0.35
-    return round(min(2.4, score), 3)
-
-
-def extract_salient_excerpt(
-    text: str,
-    focus_terms: set[str] | None = None,
-    max_sentences: int = 7,
-    max_chars: int = 520,
-    direct_terms: set[str] | None = None,
-) -> str:
-    """Select the highest-signal verbatim sentences across ALL paragraphs in original reading order."""
-    cleaned = re.sub(r"\s+", " ", text.strip())
-    if len(cleaned) <= max_chars:
-        return cleaned
-
-    parts = [p.strip() for p in SENTENCE_SPLIT_RE.split(text.strip()) if p.strip()]
-    if not parts:
-        return cleaned[: max_chars - 3] + "..."
-
-    focus_stems = {stem_token(t) for t in (focus_terms or set())}
-    direct_stems = {stem_token(t) for t in (direct_terms or set())}
-    anchor_stems = direct_stems if direct_stems else focus_stems
-    hit_indices = {
-        idx
-        for idx, seg in enumerate(parts)
-        if anchor_stems and ({stem_token(t) for t in extract_distinctive_terms(seg)} & anchor_stems)
-    }
-    if not hit_indices and focus_stems:
-        hit_indices = {
-            idx
-            for idx, seg in enumerate(parts)
-            if {stem_token(t) for t in extract_distinctive_terms(seg)} & focus_stems
-        }
-
-    scored_sents: list[tuple[float, int, str]] = []
-    for idx, seg in enumerate(parts):
-        seg_stems = {stem_token(t) for t in extract_distinctive_terms(seg)}
-        overlap = len(seg_stems & focus_stems)
-        direct_overlap = len(seg_stems & direct_stems) if direct_stems else overlap
-        spread_overlap = max(0, overlap - direct_overlap)
-        directives = len(DIRECTIVE_SIGNAL_RE.findall(seg))
-        pivots = 1 if PIVOT_CORRECTION_RE.search(seg) else 0
-        intents = 1 if PROSPECTIVE_INTENTION_RE.search(seg) else 0
-        roadmaps = 1 if ROADMAP_SEQUENCE_RE.search(seg) else 0
-
-        # When querying a specific focus topic inside a multi-topic turn (e.g. "Gemma" inside a Screeps turn),
-        # keep ONLY focus-matching sentences and their +/-2 elaborating directive neighbors!
-        if hit_indices:
-            min_dist = min(abs(idx - h) for h in hit_indices)
-            if overlap == 0 and min_dist > 2 and pivots == 0 and 0 not in hit_indices:
-                continue
-            proximity_bonus = 0.8 if min_dist == 1 else (0.3 if min_dist == 2 else 0.0)
-        else:
-            proximity_bonus = 0.0
-
-        length_factor = 0.25 if len(seg_stems) >= 3 else -0.35
-        sent_score = (
-            4.8 * direct_overlap
-            + 1.8 * spread_overlap
-            + proximity_bonus
-            + 1.35 * min(3, directives)
-            + 1.7 * pivots
-            + 1.5 * intents
-            + 1.6 * roadmaps
-            + length_factor
-        )
-        scored_sents.append((sent_score, idx, seg))
-
-    if not scored_sents:
-        scored_sents = [(1.0, 0, parts[0])]
-
-    # Rank sentences by salience/resonance first, pack greedily within char budget, then sort chronologically!
-    ranked = sorted(scored_sents, key=lambda x: (x[0], -x[1]), reverse=True)
-    chosen_indices: list[int] = []
-    used_chars = 0
-    for _sc, idx, seg in ranked:
-        if len(chosen_indices) >= max_sentences:
-            break
-        seg_len = min(len(seg), max_chars)
-        sep_len = 5 if chosen_indices else 0
-        if chosen_indices and (used_chars + sep_len + len(seg) > max_chars):
-            continue
-        chosen_indices.append(idx)
-        used_chars += sep_len + seg_len
-
-    if not chosen_indices:
-        chosen_indices = [0]
-
-    chosen_indices.sort()
-    pieces: list[str] = []
-    prev_idx = -1
-    for idx in chosen_indices:
-        seg = parts[idx]
-        if len(seg) > max_chars and not pieces:
-            seg = seg[: max_chars - 3] + "..."
-        if prev_idx >= 0 and idx > prev_idx + 1:
-            pieces.append("... " + seg)
-        else:
-            pieces.append(seg)
-        prev_idx = idx
-
-    out = " ".join(pieces)
-    if chosen_indices[0] > 0:
-        out = "... " + out
-    if chosen_indices[-1] < len(parts) - 1 and not out.endswith("..."):
-        out = out.rstrip(".") + " ..."
+def tokenize_surface(text: str) -> list[str]:
+    out: list[str] = []
+    for m in RAW_TOKEN_RE.finditer(text.lower()):
+        raw = m.group(0)
+        clean = raw.lstrip("$").strip("_")
+        if clean and ((raw.startswith("$") and clean.isdigit()) or len(clean) >= 2):
+            out.append(clean)
     return out
 
 
-# Keep backwards-compatible alias
-extract_resonant_excerpt = extract_salient_excerpt
+def word_char_grams(word: str) -> frozenset[str]:
+    if len(word) < 5 or word.isdigit() or word in _SYNTAX_GLUE:
+        return frozenset()
+    p = f"_{word}_"
+    return frozenset(p[i : i + 3] for i in range(len(p) - 2))
+
+
+def is_pure_approval(text: str) -> bool:
+    cleaned = text.strip()
+    if len(cleaned) > 75 or "?" in cleaned:
+        return False
+    toks = [t for t in tokenize_surface(cleaned) if t not in _SYNTAX_GLUE]
+    if not toks or len(toks) > 9:
+        return False
+    ack_hits = sum(1 for t in toks if t in _APPROVAL_WORDS or stem_token(t) in _APPROVAL_WORDS)
+    if len(toks) <= 2:
+        return ack_hits == len(toks)
+    return (ack_hits / len(toks)) >= 0.75
 
 
 def format_age(seconds: float) -> str:
@@ -413,15 +198,105 @@ def format_age(seconds: float) -> str:
     return f"{seconds / 86400.0:.1f}d ago"
 
 
-class AssociativeMemoryStore:
-    """Zero-dependency human-grounded SQLite FTS5 + ACT-R + Pivot/Roadmap associative store."""
+def extract_salient_excerpt(
+    text: str,
+    focus_terms: set[str] | None = None,
+    max_sentences: int = 7,
+    max_chars: int = 520,
+    direct_terms: set[str] | None = None,
+    term_weights: dict[str, float] | None = None,
+) -> str:
+    """Greedy submodular set-cover sentence selector preserving reading order."""
+    cleaned = re.sub(r"\s+", " ", text.strip())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    parts = [p.strip() for p in SENTENCE_SPLIT_RE.split(text.strip()) if p.strip()]
+    if not parts:
+        return cleaned[: max_chars - 3] + "..."
 
-    VIVID_THRESHOLD = 3.05
-    FAINT_THRESHOLD = 1.65
+    weights = term_weights or {}
+    focus_stems = {stem_token(t) for t in (focus_terms or set()) if stem_token(t) not in _SYNTAX_GLUE} - {""}
+    direct_stems = {stem_token(t) for t in (direct_terms or set()) if stem_token(t) not in _SYNTAX_GLUE} - {""}
+    target_direct = direct_stems or focus_stems
+
+    sent_stems = [
+        {stem_token(t) for t in tokenize_surface(seg) if t not in _SYNTAX_GLUE and stem_token(t) not in _SYNTAX_GLUE}
+        for seg in parts
+    ]
+    bonuses = [
+        1.4 * bool(PIVOT_CORRECTION_RE.search(seg))
+        + 1.3 * bool(PROSPECTIVE_INTENTION_RE.search(seg))
+        + 1.3 * bool(ROADMAP_SEQUENCE_RE.search(seg))
+        + 0.85 * min(3, len(DIRECTIVE_SIGNAL_RE.findall(seg)))
+        for seg in parts
+    ]
+
+    chosen: list[int] = []
+    chosen_set, cov_d, cov_s = set(), set(), set()
+    used = 0
+    for _ in range(max_sentences):
+        best_idx, best_gain = -1, -1.0
+        for idx, seg in enumerate(parts):
+            if idx in chosen_set or (chosen and used + 5 + len(seg) > max_chars):
+                continue
+            sst = sent_stems[idx]
+            d_all = sst & target_direct
+            s_all = (sst & focus_stems) - target_direct
+            prox = 0.45 if any(abs(idx - c) == 1 for c in chosen_set) else 0.0
+            gain = (
+                3.4 * sum(weights.get(st, 2.2) for st in (d_all - cov_d))
+                + 0.35 * sum(weights.get(st, 2.2) for st in (d_all & cov_d))
+                + 1.25 * sum(weights.get(st, 1.0) for st in (s_all - cov_s))
+                + 0.15 * sum(weights.get(st, 1.0) for st in (s_all & cov_s))
+                + bonuses[idx]
+                + prox
+            )
+            if gain > best_gain:
+                best_gain, best_idx = gain, idx
+        if best_idx < 0 or (chosen and best_gain <= 0.15):
+            break
+        chosen.append(best_idx)
+        chosen_set.add(best_idx)
+        cov_d |= sent_stems[best_idx] & target_direct
+        cov_s |= (sent_stems[best_idx] & focus_stems) - target_direct
+        used += (5 if len(chosen) > 1 else 0) + min(len(parts[best_idx]), max_chars)
+
+    chosen = sorted(chosen or [0])
+    pieces, prev = [], -1
+    for idx in chosen:
+        seg = parts[idx][: max_chars - 3] + "..." if (len(parts[idx]) > max_chars and not pieces) else parts[idx]
+        pieces.append(("... " + seg) if (prev >= 0 and idx > prev + 1) else seg)
+        prev = idx
+    out = " ".join(pieces)
+    if chosen[0] > 0:
+        out = "... " + out
+    if chosen[-1] < len(parts) - 1 and not out.endswith("..."):
+        out = out.rstrip(".") + " ..."
+    return out
+
+
+extract_resonant_excerpt = extract_salient_excerpt
+
+
+class AssociativeMemoryStore:
+    """Compact Dirichlet self-information + local sentence synergy + self-echo-free correlation store."""
+
+    VIVID_THRESHOLD = 2.8
+    FAINT_THRESHOLD = 1.35
 
     def __init__(self, db_path: Path) -> None:
-        self.db_path = db_path
+        self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._cache_sig: tuple[int, int] = (-1, -1)
+        self._docs: dict[int, dict[str, Any]] = {}
+        self._sess_ordered_ids: dict[str, list[int]] = defaultdict(list)
+        self._df_stem: Counter[str] = Counter()
+        self._cooccur: dict[str, Counter[str]] = defaultdict(Counter)
+        self._stem_surface: dict[str, str] = {}
+        self._gram_to_vocab: dict[str, list[tuple[str, frozenset[str]]]] = defaultdict(list)
+        self._vocab_seen: set[str] = set()
+        self._access_ts: dict[int, list[float]] = defaultdict(list)
+        self._avg_words: float = 60.0
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -437,57 +312,26 @@ class AssociativeMemoryStore:
                 """
                 CREATE TABLE IF NOT EXISTS episodes (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    ts_epoch REAL NOT NULL,
-                    ts_utc TEXT NOT NULL,
-                    session_id TEXT NOT NULL,
-                    workspace TEXT NOT NULL,
-                    turn_num INTEGER NOT NULL,
-                    kind TEXT NOT NULL DEFAULT 'user',
-                    text TEXT NOT NULL,
-                    has_intention INTEGER NOT NULL DEFAULT 0,
-                    is_pivot INTEGER NOT NULL DEFAULT 0,
-                    is_roadmap INTEGER NOT NULL DEFAULT 0,
+                    ts_epoch REAL NOT NULL, ts_utc TEXT NOT NULL,
+                    session_id TEXT NOT NULL, workspace TEXT NOT NULL,
+                    turn_num INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'user',
+                    text TEXT NOT NULL, has_intention INTEGER NOT NULL DEFAULT 0,
+                    is_pivot INTEGER NOT NULL DEFAULT 0, is_roadmap INTEGER NOT NULL DEFAULT 0,
                     salience REAL NOT NULL DEFAULT 1.0
                 );
-
-                CREATE INDEX IF NOT EXISTS idx_episodes_session_turn
-                    ON episodes(session_id, turn_num);
-
-                CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(
-                    text,
-                    content='episodes',
-                    content_rowid='id',
-                    tokenize='porter unicode61'
-                );
-
-                CREATE TABLE IF NOT EXISTS access_history (
-                    episode_id INTEGER NOT NULL,
-                    ts_epoch REAL NOT NULL
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_access_episode
-                    ON access_history(episode_id);
-
-                CREATE TABLE IF NOT EXISTS concept_edges (
-                    term_a TEXT NOT NULL,
-                    term_b TEXT NOT NULL,
-                    weight REAL NOT NULL DEFAULT 1.0,
-                    last_ts REAL NOT NULL,
-                    PRIMARY KEY (term_a, term_b)
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_concept_a
-                    ON concept_edges(term_a, weight DESC);
+                CREATE INDEX IF NOT EXISTS idx_episodes_session_turn ON episodes(session_id, turn_num);
+                CREATE TABLE IF NOT EXISTS access_history (episode_id INTEGER NOT NULL, ts_epoch REAL NOT NULL);
+                CREATE INDEX IF NOT EXISTS idx_access_episode ON access_history(episode_id);
                 """
             )
-            # Lightweight idempotent column migration for pre-existing v2 test DBs
             cols = {str(r["name"]) for r in con.execute("PRAGMA table_info(episodes)").fetchall()}
-            if "is_pivot" not in cols:
-                con.execute("ALTER TABLE episodes ADD COLUMN is_pivot INTEGER NOT NULL DEFAULT 0")
-            if "is_roadmap" not in cols:
-                con.execute("ALTER TABLE episodes ADD COLUMN is_roadmap INTEGER NOT NULL DEFAULT 0")
-            if "salience" not in cols:
-                con.execute("ALTER TABLE episodes ADD COLUMN salience REAL NOT NULL DEFAULT 1.0")
+            for col, ddl in (
+                ("is_pivot", "INTEGER NOT NULL DEFAULT 0"),
+                ("is_roadmap", "INTEGER NOT NULL DEFAULT 0"),
+                ("salience", "REAL NOT NULL DEFAULT 1.0"),
+            ):
+                if col not in cols:
+                    con.execute(f"ALTER TABLE episodes ADD COLUMN {col} {ddl}")
 
     def episode_count(self) -> int:
         with self._connect() as con:
@@ -503,17 +347,15 @@ class AssociativeMemoryStore:
         kind: str = "user",
         now_epoch: float | None = None,
     ) -> int | None:
-        """Append a human utterance or explicit note (never AI output) and update concept graph."""
         cleaned = text.strip()
         if not cleaned:
             return None
         ts = float(now_epoch if now_epoch is not None else time.time())
         ts_utc = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
-        has_intent = 1 if (kind == "note" or detect_prospective_intention(cleaned)) else 0
-        is_pivot = 1 if detect_pivot_correction(cleaned) else 0
-        is_roadmap = 1 if detect_roadmap_sequence(cleaned) else 0
-        salience = compute_episode_salience(cleaned, kind=kind)
-
+        has_intent = int(kind == "note" or bool(PROSPECTIVE_INTENTION_RE.search(cleaned)))
+        is_pivot = int(bool(PIVOT_CORRECTION_RE.search(cleaned)))
+        is_roadmap = int(bool(ROADMAP_SEQUENCE_RE.search(cleaned)))
+        salience = 0.08 if (kind != "note" and is_pure_approval(cleaned)) else 1.0
         with self._connect() as con:
             last = con.execute(
                 "SELECT id, text, turn_num FROM episodes WHERE session_id = ? ORDER BY id DESC LIMIT 1",
@@ -521,81 +363,138 @@ class AssociativeMemoryStore:
             ).fetchone()
             if last and str(last["text"]) == cleaned:
                 return int(last["id"])
-
             if turn_num <= 0:
                 turn_num = (int(last["turn_num"]) + 1) if last else 1
-
             cur = con.execute(
-                """
-                INSERT INTO episodes (
-                    ts_epoch, ts_utc, session_id, workspace, turn_num, kind, text,
-                    has_intention, is_pivot, is_roadmap, salience
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    ts,
-                    ts_utc,
-                    session_id,
-                    workspace,
-                    turn_num,
-                    kind,
-                    cleaned,
-                    has_intent,
-                    is_pivot,
-                    is_roadmap,
-                    salience,
-                ),
+                "INSERT INTO episodes (ts_epoch, ts_utc, session_id, workspace, turn_num, kind, text, "
+                "has_intention, is_pivot, is_roadmap, salience) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (ts, ts_utc, session_id, workspace, turn_num, kind, cleaned, has_intent, is_pivot, is_roadmap, salience),
             )
             ep_id = int(cur.lastrowid)
-            con.execute("INSERT INTO episodes_fts(rowid, text) VALUES (?, ?)", (ep_id, cleaned))
             con.execute("INSERT INTO access_history(episode_id, ts_epoch) VALUES (?, ?)", (ep_id, ts))
+        return ep_id
 
-            # Bind 1-hop associative co-occurrence edges strictly within each sentence (never across paragraph jumps)
-            if salience >= 0.30:
-                pair_weights: dict[tuple[str, str], float] = {}
-                for sent in SENTENCE_SPLIT_RE.split(cleaned):
-                    stream = extract_sliding_stream_terms(sent, max_tokens=40)
-                    if len(stream) < 2:
-                        continue
-                    for i, a in enumerate(stream):
-                        upper = min(len(stream), i + 10)
-                        for j in range(i + 1, upper):
-                            b = stream[j]
-                            if stem_token(a) == stem_token(b):
-                                continue
-                            inc = 1.0 if (j - i) <= 4 else 0.65
-                            for u_surf, v_surf in ((a, b), (b, a)):
-                                key = (stem_token(u_surf), v_surf)
-                                prev = pair_weights.get(key, 0.0)
-                                if inc > prev:
-                                    pair_weights[key] = inc
-                if pair_weights:
-                    edge_rows = [(u, v, inc, ts, inc) for (u, v), inc in pair_weights.items()]
-                    con.executemany(
-                        """
-                        INSERT INTO concept_edges (term_a, term_b, weight, last_ts)
-                        VALUES (?, ?, ?, ?)
-                        ON CONFLICT(term_a, term_b) DO UPDATE SET
-                            weight = MIN(25.0, concept_edges.weight + ?),
-                            last_ts = excluded.last_ts
-                        """,
-                        edge_rows,
-                    )
-            return ep_id
+    def _ensure_index(self, con: sqlite3.Connection) -> None:
+        sig_row = con.execute("SELECT COUNT(*) AS c, COALESCE(MAX(id), 0) AS m FROM episodes").fetchone()
+        sig = (int(sig_row["c"]), int(sig_row["m"]))
+        if sig == self._cache_sig:
+            return
 
-    def _actr_base_level(self, con: sqlite3.Connection, episode_id: int, now_epoch: float) -> float:
+        self._docs.clear()
+        self._sess_ordered_ids.clear()
+        self._df_stem.clear()
+        self._cooccur.clear()
+        self._stem_surface.clear()
+        self._gram_to_vocab.clear()
+        self._vocab_seen.clear()
+        self._access_ts.clear()
+
+        for ar in con.execute("SELECT episode_id, ts_epoch FROM access_history ORDER BY ts_epoch DESC").fetchall():
+            lst = self._access_ts[int(ar["episode_id"])]
+            if len(lst) < 32:
+                lst.append(float(ar["ts_epoch"]))
+
         rows = con.execute(
-            "SELECT ts_epoch FROM access_history WHERE episode_id = ? ORDER BY ts_epoch DESC LIMIT 32",
-            (episode_id,),
+            "SELECT id, ts_epoch, ts_utc, session_id, workspace, turn_num, kind, text, "
+            "has_intention, is_pivot, is_roadmap, salience FROM episodes ORDER BY turn_num ASC, id ASC"
         ).fetchall()
-        if not rows:
-            return -1.5
-        power_sum = 0.0
+
+        total_words, sub_cnt = 0, 0
         for r in rows:
-            age_minutes = max(0.5, (now_epoch - float(r["ts_epoch"])) / 60.0)
-            power_sum += age_minutes ** -0.5
-        return math.log(max(power_sum, 1e-6))
+            eid, txt = int(r["id"]), str(r["text"])
+            surf = tokenize_surface(txt)
+            tf_stem: Counter[str] = Counter()
+            for w in surf:
+                if w in _SYNTAX_GLUE:
+                    continue
+                st = stem_token(w)
+                if not st or st in _SYNTAX_GLUE:
+                    continue
+                tf_stem[st] += 1
+                self._stem_surface.setdefault(st, w)
+                if w not in self._vocab_seen and len(w) >= 5 and not w.isdigit():
+                    self._vocab_seen.add(w)
+                    gs = word_char_grams(w)
+                    for g in gs:
+                        self._gram_to_vocab[g].append((st, gs))
+
+            for st in tf_stem:
+                self._df_stem[st] += 1
+
+            sent_pos: dict[str, list[int]] = defaultdict(list)
+            is_ack = is_pure_approval(txt)
+            sal = 0.08 if (str(r["kind"]) != "note" and is_ack) else float(r["salience"])
+            if sal >= 0.25 and not is_ack:
+                total_words += max(1, len(surf))
+                sub_cnt += 1
+                for s_idx, sent in enumerate(SENTENCE_SPLIT_RE.split(txt)):
+                    uniq_s: list[str] = []
+                    for w in tokenize_surface(sent):
+                        if w not in _SYNTAX_GLUE:
+                            st = stem_token(w)
+                            if st and st not in _SYNTAX_GLUE and (not uniq_s or uniq_s[-1] != st):
+                                uniq_s.append(st)
+                    for st in set(uniq_s):
+                        sent_pos[st].append(s_idx)
+                    for i, a in enumerate(uniq_s[:48]):
+                        for j in range(i + 1, min(len(uniq_s), i + 13)):
+                            b = uniq_s[j]
+                            if a != b:
+                                w_inc = 1.0 if (j - i) <= 5 else 0.70
+                                self._cooccur[a][b] += w_inc
+                                self._cooccur[b][a] += w_inc
+
+            sess_id = str(r["session_id"])
+            self._sess_ordered_ids[sess_id].append(eid)
+            self._docs[eid] = {
+                "id": eid, "ts_epoch": float(r["ts_epoch"]), "ts_utc": str(r["ts_utc"]),
+                "session_id": sess_id, "workspace": str(r["workspace"]),
+                "turn_num": int(r["turn_num"]), "kind": str(r["kind"]), "text": txt,
+                "has_intention": bool(r["has_intention"]),
+                "is_pivot": bool(r["is_pivot"]) or bool(PIVOT_CORRECTION_RE.search(txt)),
+                "is_roadmap": bool(r["is_roadmap"]), "salience": sal,
+                "tf_stem": tf_stem, "sent_pos": sent_pos, "word_count": max(1, len(surf)),
+                "rare_vec": {}, "rare_norm": 1.0,
+            }
+
+        self._avg_words = max(25.0, total_words / max(1, sub_cnt))
+        n_docs = max(1, len(self._docs))
+        for d in self._docs.values():
+            vec = {
+                st: self._stem_idf(st, n_docs) * (1.0 + 0.6 * math.log(tf))
+                for st, tf in d["tf_stem"].items()
+                if self._stem_idf(st, n_docs) >= 1.25
+            }
+            d["rare_vec"] = vec
+            d["rare_norm"] = math.sqrt(sum(v * v for v in vec.values())) or 1.0
+        self._cache_sig = sig
+
+    def _stem_idf(self, st: str, n_docs: int) -> float:
+        if not st or st in _SYNTAX_GLUE:
+            return 0.0
+        return max(0.0, -math.log((self._df_stem.get(st, 0) + 0.45) / (n_docs + 16.0)) - 0.42)
+
+    def _fuzzy_vocab_matches(self, q_grams: frozenset[str]) -> list[tuple[str, float]]:
+        if not q_grams:
+            return []
+        counts: Counter[tuple[str, frozenset[str]]] = Counter()
+        for g in q_grams:
+            for item in self._gram_to_vocab.get(g, ()):
+                counts[item] += 1
+        best: dict[str, float] = {}
+        qn = len(q_grams)
+        for (dst, d_grams), inter in counts.items():
+            if inter >= 3:
+                dice = (2.0 * inter) / (qn + len(d_grams))
+                if dice >= 0.52 and dice > best.get(dst, 0.0):
+                    best[dst] = dice
+        return list(best.items())
+
+    def _actr_base_level(self, episode_id: int, now_epoch: float) -> float:
+        ts_list = self._access_ts.get(episode_id)
+        if not ts_list:
+            return -1.5
+        return math.log(max(sum(max(0.5, (now_epoch - ts) / 60.0) ** -0.5 for ts in ts_list[:32]), 1e-6))
 
     def recall_associative(
         self,
@@ -606,549 +505,323 @@ class AssociativeMemoryStore:
         max_results: int = 4,
         token_budget: int = 420,
     ) -> list[dict[str, Any]]:
-        """Recall human episodes grounded in manual conversation physics (returned oldest -> newest)."""
         cleaned_query = query_text.strip()
         if not cleaned_query:
             return []
-
-        is_nav_query = bool(NAVIGATION_QUERY_RE.search(cleaned_query))
-        # Gate 0: Pure short operational approvals ("Yes, go ahead and build", "Approved") -> 0 noise
-        if not is_nav_query and len(cleaned_query) <= 75 and PURE_APPROVAL_RE.match(cleaned_query):
-            if len(extract_distinctive_terms(cleaned_query)) <= 2:
-                return []
-
-        direct_terms = extract_distinctive_terms(cleaned_query, max_terms=16)
-        if not direct_terms and not is_nav_query:
+        is_nav = bool(NAVIGATION_QUERY_RE.search(cleaned_query))
+        if not is_nav and is_pure_approval(cleaned_query):
             return []
 
         now_ts = float(now_epoch if now_epoch is not None else time.time())
-        direct_set = set(direct_terms)
-
         with self._connect() as con:
-            total_docs = max(1, self.episode_count())
-
-            # Exclude ONLY the immediate last turns of current_session_id (never hide newer episodes from other sessions!)
-            excluded_ids: tuple[int, ...] = ()
-            if current_session_id and skip_recent_turns > 0:
-                recent_rows = con.execute(
-                    "SELECT id FROM episodes WHERE session_id = ? ORDER BY id DESC LIMIT ?",
-                    (current_session_id, skip_recent_turns),
-                ).fetchall()
-                if recent_rows:
-                    excluded_ids = tuple(int(r["id"]) for r in recent_rows)
-
-            excl_ep_sql = (
-                f"id NOT IN ({','.join('?' for _ in excluded_ids)}) AND "
-                if excluded_ids
-                else ""
-            )
-            excl_join_sql = (
-                f"AND e.id NOT IN ({','.join('?' for _ in excluded_ids)})"
-                if excluded_ids
-                else ""
-            )
-
-            scored_by_id: dict[int, dict[str, Any]] = {}
-
-            # Gate 1: Roadmap / Parked-Stack Recall on "What's next?" / "Where were we?" navigation prompts
-            if is_nav_query:
-                roadmap_rows = con.execute(
-                    f"""
-                    SELECT id, ts_epoch, ts_utc, session_id, workspace, turn_num, kind, text,
-                           has_intention, is_pivot, is_roadmap, salience
-                    FROM episodes
-                    WHERE {excl_ep_sql}(is_roadmap = 1 OR has_intention = 1 OR is_pivot = 1)
-                      AND salience >= 0.45
-                    ORDER BY is_roadmap DESC, ts_epoch DESC
-                    LIMIT 6
-                    """,
-                    excluded_ids,
-                ).fetchall()
-                for idx_rm, r in enumerate(roadmap_rows[:3]):
-                    ep_id = int(r["id"])
-                    rm_score = 4.2 - 0.45 * idx_rm + (0.6 if int(r["is_roadmap"]) else 0.0)
-                    scored_by_id[ep_id] = {
-                        "episode_id": ep_id,
-                        "ts_epoch": float(r["ts_epoch"]),
-                        "ts_utc": str(r["ts_utc"]),
-                        "age": format_age(now_ts - float(r["ts_epoch"])),
-                        "session_id": str(r["session_id"]),
-                        "workspace": str(r["workspace"]),
-                        "turn_num": int(r["turn_num"]),
-                        "kind": str(r["kind"]),
-                        "has_intention": bool(r["has_intention"]),
-                        "is_pivot": bool(r["is_pivot"]),
-                        "is_roadmap": bool(r["is_roadmap"]),
-                        "activation": round(rm_score, 3),
-                        "strength": "vivid" if idx_rm <= 1 else "faint",
-                        "matched_direct": [],
-                        "matched_spread_terms": [],
-                        "matched_associations": ["roadmap-stack"],
-                        "raw_text": str(r["text"]),
-                    }
-
-            if direct_terms:
-                def _fts_clauses_for_terms(terms: list[str]) -> list[str]:
-                    clauses: list[str] = []
-                    for t in terms:
-                        clean_t = re.sub(r"[^a-z0-9_]", "", t)
-                        if len(clean_t) < 3:
-                            continue
-                        base_alpha = re.sub(r"^([a-z]{4,})\d+$", r"\1", clean_t)
-                        st = stem_token(clean_t)
-                        q_exact = f'"{clean_t}"'
-                        if q_exact not in clauses:
-                            clauses.append(q_exact)
-                        if st.isalpha() and (len(st) >= 5 or st == "surg"):
-                            q_stem = f'"{st}"*'
-                            if q_stem not in clauses:
-                                clauses.append(q_stem)
-                        if len(base_alpha) >= 5 and base_alpha.isalpha():
-                            q_pref = f'"{base_alpha}"*'
-                            if q_pref not in clauses:
-                                clauses.append(q_pref)
-                        elif base_alpha != clean_t and len(base_alpha) >= 4:
-                            q_base = f'"{base_alpha}"'
-                            if q_base not in clauses:
-                                clauses.append(q_base)
-                    return clauses
-
-                def _measure_term_df(t: str) -> int:
-                    clauses = _fts_clauses_for_terms([t])
-                    if not clauses:
-                        return 0
-                    df_row = con.execute(
-                        "SELECT COUNT(*) AS c FROM episodes_fts WHERE episodes_fts MATCH ?",
-                        (" OR ".join(clauses),),
-                    ).fetchone()
-                    return int(df_row["c"]) if df_row else 0
-
-                effective_docs = max(total_docs, 18)
-                max_bridge_df = max(2, min(8, int(0.12 * total_docs)))
-                max_source_bridge_df = max(3, min(14, int(0.20 * total_docs))) if total_docs >= 15 else total_docs
-
-                term_df: dict[str, int] = {}
-                term_idf: dict[str, float] = {}
-                for t in direct_terms:
-                    df = _measure_term_df(t)
-                    term_df[t] = df
-                    term_idf[t] = max(
-                        0.45, math.log(1.0 + (effective_docs + 1.0) / (max(1, df) + 0.5))
-                    )
-
-                # 1-hop spreading activation per specific query stem (so high-DF hubs never starve rare concepts)
-                stem_to_direct: dict[str, str] = {stem_token(t): t for t in direct_terms}
-                direct_stems = set(stem_to_direct.keys())
-
-                spread_weights: dict[str, tuple[float, str, float]] = {}
-                for st_a, via_surface in stem_to_direct.items():
-                    if term_df.get(via_surface, 0) > max_source_bridge_df:
-                        continue
-                    edge_rows = con.execute(
-                        """
-                        SELECT term_a, term_b, weight
-                        FROM concept_edges
-                        WHERE term_a = ? AND weight >= 0.55
-                        ORDER BY weight DESC
-                        LIMIT 8
-                        """,
-                        (st_a,),
-                    ).fetchall()
-                    src_idf_scale = min(1.15, max(0.65, term_idf.get(via_surface, 1.0) / 2.2))
-                    for r in edge_rows:
-                        tb = str(r["term_b"])
-                        tb_stem = stem_token(tb)
-                        if tb_stem in direct_stems or tb in STOPWORDS or tb_stem in STOPWORDS:
-                            continue
-                        raw_w = float(r["weight"])
-                        w = min(0.82, (0.42 + 0.16 * math.log1p(raw_w)) * src_idf_scale)
-                        prev = spread_weights.get(tb)
-                        if prev is None or w > prev[0]:
-                            spread_weights[tb] = (w, via_surface, raw_w)
-
-                # Deduplicate top_spread by stem so plural variants don't double-count
-                top_spread: list[tuple[str, tuple[float, str, float]]] = []
-                seen_spread_stems: set[str] = set()
-                for tb, info in sorted(
-                    spread_weights.items(), key=lambda kv: kv[1][0], reverse=True
-                ):
-                    st = stem_token(tb)
-                    if st not in seen_spread_stems:
-                        df_tb = _measure_term_df(tb)
-                        term_df[tb] = df_tb
-                        term_idf[tb] = max(
-                            0.45, math.log(1.0 + (effective_docs + 1.0) / (max(1, df_tb) + 0.5))
-                        )
-                        if df_tb > max_bridge_df:
-                            continue
-                        seen_spread_stems.add(st)
-                        top_spread.append((tb, info))
-                        if len(top_spread) >= 12:
-                            break
-                spread_map = dict(top_spread)
-
-                direct_fts_clauses = _fts_clauses_for_terms(direct_terms)
-                spread_fts_clauses = _fts_clauses_for_terms([t for t, _ in top_spread])
-
-                cand_by_id: dict[int, sqlite3.Row] = {}
-                if direct_fts_clauses:
-                    direct_rows = con.execute(
-                        f"""
-                        SELECT e.id, e.ts_epoch, e.ts_utc, e.session_id, e.workspace,
-                               e.turn_num, e.kind, e.text, e.has_intention,
-                               e.is_pivot, e.is_roadmap, e.salience,
-                               bm25(episodes_fts) AS raw_bm25
-                        FROM episodes_fts
-                        JOIN episodes e ON e.id = episodes_fts.rowid
-                        WHERE episodes_fts MATCH ?
-                          {excl_join_sql}
-                          AND e.salience >= 0.30
-                        ORDER BY raw_bm25 ASC
-                        LIMIT 40
-                        """,
-                        (" OR ".join(direct_fts_clauses), *excluded_ids),
-                    ).fetchall()
-                    for row in direct_rows:
-                        cand_by_id[int(row["id"])] = row
-
-                if spread_fts_clauses:
-                    spread_rows = con.execute(
-                        f"""
-                        SELECT e.id, e.ts_epoch, e.ts_utc, e.session_id, e.workspace,
-                               e.turn_num, e.kind, e.text, e.has_intention,
-                               e.is_pivot, e.is_roadmap, e.salience,
-                               bm25(episodes_fts) AS raw_bm25
-                        FROM episodes_fts
-                        JOIN episodes e ON e.id = episodes_fts.rowid
-                        WHERE episodes_fts MATCH ?
-                          {excl_join_sql}
-                          AND e.salience >= 0.30
-                        ORDER BY raw_bm25 ASC
-                        LIMIT 20
-                        """,
-                        (" OR ".join(spread_fts_clauses), *excluded_ids),
-                    ).fetchall()
-                    for row in spread_rows:
-                        cand_by_id.setdefault(int(row["id"]), row)
-
-                if cand_by_id:
-                    cand_rows = list(cand_by_id.values())
-
-                    for r in cand_rows:
-                        ep_id = int(r["id"])
-                        ep_text_lower = str(r["text"]).lower()
-                        ep_stems = {stem_token(t) for t in extract_distinctive_terms(ep_text_lower)}
-
-                        matched_direct = [t for t in direct_terms if stem_token(t) in ep_stems]
-                        matched_direct_set = set(matched_direct)
-                        matched_direct_stems = {stem_token(t) for t in matched_direct}
-
-                        # Cross-episode spread only through SPECIFIC concepts (`df <= max_bridge_df`),
-                        # barring ubiquitous conversational words (`code`, `hand`, `human`, `data`, `model`).
-                        raw_spread_hits = [
-                            (t, spread_map[t][1], spread_map[t][0], spread_map[t][2])
-                            for t in spread_map
-                            if stem_token(t) in ep_stems
-                            and stem_token(t) not in matched_direct_stems
-                            and spread_map[t][1] not in matched_direct_set
-                            and term_df.get(t, 0) <= max_bridge_df
-                        ]
-                        raw_spread_hits.sort(
-                            key=lambda x: term_idf.get(x[0], 1.0) * x[2], reverse=True
-                        )
-                        matched_spread: list[tuple[str, str, float, float]] = []
-                        via_counts: dict[str, int] = {}
-                        for t, via, w, raw_w in raw_spread_hits:
-                            if via_counts.get(via, 0) < 2:
-                                matched_spread.append((t, via, w, raw_w))
-                                via_counts[via] = via_counts.get(via, 0) + 1
-
-                        # Pure 0-direct recalls require >=2 corroborating spread concepts OR a reinforced edge (>=1.55)
-                        if not matched_direct:
-                            if len(matched_spread) < 2 and not any(
-                                rw >= 1.55 for (_t, _v, _w, rw) in matched_spread
-                            ):
-                                continue
-
-                        if not matched_direct and not matched_spread:
-                            continue
-
-                        covered_sources = matched_direct_set | {
-                            via for (_t, via, _w, _rw) in matched_spread
-                        }
-                        known_unmatched = sum(
-                            1
-                            for t in direct_terms
-                            if t not in covered_sources and term_df.get(t, 0) > 0
-                        )
-                        unknown_unmatched = sum(
-                            1
-                            for t in direct_terms
-                            if t not in covered_sources and term_df.get(t, 0) == 0
-                        )
-                        effective_unmatched = max(
-                            0.0, (known_unmatched + 0.50 * unknown_unmatched) - 0.5
-                        )
-
-                        direct_score = sum(term_idf.get(t, 1.0) * 1.18 for t in matched_direct)
-                        spread_score = sum(
-                            term_idf.get(t, 1.0) * w for (t, _via, w, _rw) in matched_spread
-                        )
-                        multi_hit_bonus = 0.72 * max(0, len(covered_sources) - 1)
-                        raw_resonance = direct_score + spread_score + multi_hit_bonus
-                        resonance = raw_resonance / (1.0 + 0.13 * effective_unmatched)
-
-                        base_level = self._actr_base_level(con, ep_id, now_ts)
-                        centered_base = max(-1.8, min(2.5, base_level + 1.35))
-
-                        # Primary-subject bonus when the opening sentence directly introduces the queried topic
-                        first_sent = SENTENCE_SPLIT_RE.split(str(r["text"]).strip(), maxsplit=1)[0]
-                        first_stems = {stem_token(t) for t in extract_distinctive_terms(first_sent)}
-                        lead_subject_bonus = 0.60 if (matched_direct_stems & first_stems) else 0.0
-
-                        salience = float(r["salience"])
-                        salience_delta = 0.35 * (salience - 1.0)
-                        prospective_boost = 0.75 if int(r["has_intention"]) else 0.0
-                        pivot_boost = (
-                            0.85 if (int(r["is_pivot"]) and len(matched_direct) >= 1) else 0.0
-                        )
-                        note_boost = (
-                            1.40
-                            if (str(r["kind"]) == "note" and len(matched_direct) >= 1)
-                            else (0.55 if str(r["kind"]) == "note" else 0.0)
-                        )
-
-                        activation = (
-                            resonance
-                            + 0.36 * centered_base
-                            + salience_delta
-                            + lead_subject_bonus
-                            + prospective_boost
-                            + pivot_boost
-                            + note_boost
-                        )
-                        if activation < self.FAINT_THRESHOLD:
-                            continue
-
-                        coverage_ratio = len(covered_sources) / max(1, len(direct_terms))
-                        is_vivid = activation >= self.VIVID_THRESHOLD and (
-                            len(covered_sources) >= 2
-                            or coverage_ratio >= 0.33
-                            or str(r["kind"]) == "note"
-                            or (
-                                len(matched_direct) >= 1
-                                and (
-                                    salience >= 1.55
-                                    or int(r["is_pivot"])
-                                    or int(r["has_intention"])
-                                    or lead_subject_bonus > 0
-                                )
-                            )
-                        )
-                        strength = "vivid" if is_vivid else "faint"
-
-                        prev_item = scored_by_id.get(ep_id)
-                        if prev_item is None or activation > prev_item["activation"]:
-                            scored_by_id[ep_id] = {
-                                "episode_id": ep_id,
-                                "ts_epoch": float(r["ts_epoch"]),
-                                "ts_utc": str(r["ts_utc"]),
-                                "age": format_age(now_ts - float(r["ts_epoch"])),
-                                "session_id": str(r["session_id"]),
-                                "workspace": str(r["workspace"]),
-                                "turn_num": int(r["turn_num"]),
-                                "kind": str(r["kind"]),
-                                "has_intention": bool(r["has_intention"]),
-                                "is_pivot": bool(r["is_pivot"]),
-                                "is_roadmap": bool(r["is_roadmap"]),
-                                "activation": round(activation, 3),
-                                "strength": strength,
-                                "matched_direct": matched_direct,
-                                "matched_spread_terms": [
-                                    t for (t, _via, _w, _rw) in matched_spread
-                                ],
-                                "matched_associations": [
-                                    f"{via}->{t}" for (t, via, _w, _rw) in matched_spread
-                                ],
-                                "max_spread_raw_weight": max(
-                                    (rw for (_t, _v, _w, rw) in matched_spread), default=0.0
-                                ),
-                                "raw_text": str(r["text"]),
-                            }
-
-            if not scored_by_id:
+            self._ensure_index(con)
+            n_docs = len(self._docs)
+            if n_docs == 0:
                 return []
 
-            ranked = sorted(
-                scored_by_id.values(),
-                key=lambda item: (item["activation"], item["ts_epoch"]),
-                reverse=True,
-            )
+            excluded_ids: set[int] = set()
+            if current_session_id and skip_recent_turns > 0:
+                sess_docs = sorted(
+                    (d for d in self._docs.values() if d["session_id"] == current_session_id),
+                    key=lambda d: d["id"], reverse=True,
+                )
+                excluded_ids = {d["id"] for d in sess_docs[:skip_recent_turns]}
 
-            top_direct_act = max(
-                (it["activation"] for it in ranked if it["matched_direct"]),
-                default=0.0,
-            )
+            if is_nav:
+                extra_domain = [
+                    t for t in tokenize_surface(NAVIGATION_QUERY_RE.sub(" ", cleaned_query))
+                    if t not in _SYNTAX_GLUE and t not in _NAV_SCAFFOLD_WORDS and stem_token(t) not in _NAV_SCAFFOLD_WORDS
+                ]
+                if not extra_domain:
+                    nav_cands = sorted(
+                        (d for d in self._docs.values() if d["id"] not in excluded_ids and (d["is_roadmap"] or d["has_intention"])),
+                        key=lambda d: (int(d["is_roadmap"]), d["ts_epoch"]), reverse=True,
+                    )
+                    return [
+                        {
+                            "episode_id": d["id"], "ts_epoch": d["ts_epoch"], "ts_utc": d["ts_utc"],
+                            "age": format_age(now_ts - d["ts_epoch"]), "session_id": d["session_id"],
+                            "workspace": d["workspace"], "turn_num": d["turn_num"], "kind": d["kind"],
+                            "has_intention": d["has_intention"], "is_pivot": d["is_pivot"], "is_roadmap": d["is_roadmap"],
+                            "activation": round(4.5 + 0.35 * self._actr_base_level(d["id"], now_ts), 3),
+                            "strength": "vivid", "matched_direct": [], "matched_associations": ["roadmap-stack"],
+                            "excerpt": extract_salient_excerpt(d["text"], max_sentences=4, max_chars=340),
+                        }
+                        for d in nav_cands[:max_results]
+                    ]
 
-            selected: list[dict[str, Any]] = []
-            used_tokens = 0
-            covered_windows: list[tuple[str, int, frozenset[str]]] = []
+            q_stems: list[tuple[str, str, float, list[tuple[str, float]]]] = []
+            seen_q: set[str] = set()
+            for w in tokenize_surface(cleaned_query):
+                if w not in _SYNTAX_GLUE:
+                    st = stem_token(w)
+                    if st and st not in _SYNTAX_GLUE and st not in seen_q:
+                        idf = self._stem_idf(st, n_docs)
+                        if idf > 0.15:
+                            seen_q.add(st)
+                            q_stems.append((st, w, idf, self._fuzzy_vocab_matches(word_char_grams(w))))
+            if not q_stems:
+                return []
 
-            for item in ranked:
-                if len(selected) >= max_results:
-                    break
-                if not item["matched_direct"] and top_direct_act >= 8.0 and item["activation"] < 0.30 * top_direct_act:
+            # Cross-episode (`df >= 2`) 1-hop PPMI bridges
+            q_stem_set = {st for st, _w, _idf, _fz in q_stems}
+            spread_map: dict[str, tuple[str, float]] = {}
+            for st, via_w, q_idf, _fz in sorted(q_stems, key=lambda x: x[2], reverse=True)[:8]:
+                if q_idf < 1.05 or self._df_stem.get(st, 0) == 0:
                     continue
-                sess = item["session_id"]
-                tnum = item["turn_num"]
-                item_direct = frozenset(stem_token(t) for t in item["matched_direct"])
-                is_note = item["kind"] == "note"
+                df_a = max(1, self._df_stem[st])
+                cands_nb: list[tuple[float, str]] = []
+                for nb, co_w in self._cooccur.get(st, {}).items():
+                    df_b = self._df_stem.get(nb, 0)
+                    if df_b >= 2 and nb not in q_stem_set and nb not in _SYNTAX_GLUE:
+                        nb_idf = self._stem_idf(nb, n_docs)
+                        if nb_idf >= 1.0:
+                            assoc = (co_w / math.sqrt(df_a * df_b)) * min(q_idf, nb_idf)
+                            if assoc > 0.35:
+                                cands_nb.append((assoc, nb))
+                cands_nb.sort(reverse=True)
+                for asc, nb in cands_nb[:5]:
+                    w_sp = min(2.2, 0.78 * asc)
+                    if w_sp > spread_map.get(nb, ("", 0.0))[1]:
+                        spread_map[nb] = (via_w, w_sp)
 
-                # Keep adjacent turns separate when the neighbor is a pivot, note, or brings NEW direct query terms;
-                # collapse <=4-turn bursts in the same session when they cover no new direct terms!
-                if not is_note:
-                    if not item["is_pivot"] and any(
-                        s == sess and abs(tnum - tn) <= 1 and (not item_direct or item_direct.issubset(prev_d))
-                        for (s, tn, prev_d) in covered_windows
-                    ):
+            term_weights = {st: idf ** 1.45 for st, _w, idf, _fz in q_stems}
+            for nb, (_via, wsp) in spread_map.items():
+                term_weights.setdefault(nb, wsp)
+
+            raw_scores: dict[int, float] = {}
+            doc_details: dict[int, dict[str, Any]] = {}
+            avg_w = self._avg_words
+
+            for eid, d in self._docs.items():
+                if eid in excluded_ids or (d["kind"] != "note" and d["salience"] < 0.20):
+                    continue
+                tf_map: Counter[str] = d["tf_stem"]
+                dl_norm = 0.42 + 0.58 * (d["word_count"] / avg_w)
+                matched_direct, hit_hw, matched_q, direct_mass = [], [], set(), 0.0
+
+                for st, surf_w, idf, fuzzy_hits in q_stems:
+                    tf = tf_map.get(st, 0)
+                    if tf > 0:
+                        matched_direct.append(surf_w)
+                        matched_q.add(st)
+                        direct_mass += (idf ** 1.55) * ((tf * 1.75) / (tf + 0.75 * dl_norm))
+                        if idf >= 0.95:
+                            hit_hw.append((st, idf))
+                    elif fuzzy_hits:
+                        best_dice, best_dst = max(((dice, dst) for dst, dice in fuzzy_hits if dst in tf_map), default=(0.0, ""))
+                        if best_dice >= 0.52:
+                            matched_direct.append(surf_w)
+                            matched_q.add(st)
+                            eff_idf = min(idf, max(1.0, self._stem_idf(best_dst, n_docs)))
+                            direct_mass += (0.72 * best_dice) * (eff_idf ** 1.45) / (0.65 + 0.35 * dl_norm)
+                            if eff_idf >= 0.95:
+                                hit_hw.append((best_dst, eff_idf))
+
+                synergy = 0.0
+                if len(hit_hw) >= 2:
+                    s_pos = d["sent_pos"]
+                    top_hw = sorted(hit_hw, key=lambda x: x[1], reverse=True)[:5]
+                    for i in range(len(top_hw)):
+                        pa = s_pos.get(top_hw[i][0], ())
+                        for j in range(i + 1, len(top_hw)) if pa else ():
+                            pb = s_pos.get(top_hw[j][0], ())
+                            if pb:
+                                min_sd = min(abs(a - b) for a in pa for b in pb)
+                                if min_sd <= 2:
+                                    prox_w = 0.54 if min_sd == 0 else (0.34 if min_sd == 1 else 0.16)
+                                    synergy += prox_w * math.sqrt(top_hw[i][1] * top_hw[j][1])
+                    synergy /= 0.58 + 0.42 * math.sqrt(d["word_count"] / avg_w)
+
+                # Self-echo subtraction: `via_w` cannot 1-hop spread into an episode that already matched `via_w` directly!
+                spread_hits = [
+                    (self._stem_surface.get(nb, nb), via_w, wsp)
+                    for nb, (via_w, wsp) in spread_map.items()
+                    if nb in tf_map and stem_token(via_w) not in matched_q
+                ]
+                conv_mult = 1.32 if len(spread_hits) >= 2 else 1.0
+                spread_mass = (conv_mult * sum(wsp for (_s, _v, wsp) in spread_hits)) / (0.55 + 0.45 * dl_norm)
+                hub_prior = 0.35 * math.log1p(max(0.0, d["word_count"] / avg_w - 1.15)) if (direct_mass + spread_mass) > 0 else 0.0
+                raw_sig = direct_mass + synergy + spread_mass - hub_prior
+                if raw_sig > 0.35:
+                    raw_scores[eid] = raw_sig
+                    spread_hits.sort(key=lambda x: x[2], reverse=True)
+                    doc_details[eid] = {"matched_direct": matched_direct, "matched_q_stems": matched_q, "spread_hits": spread_hits}
+
+            if not raw_scores:
+                return []
+
+            all_vals = [raw_scores.get(eid, 0.0) for eid in self._docs if eid not in excluded_ids]
+            mean_s = sum(all_vals) / max(1, len(all_vals))
+            std_s = max(1.0, math.sqrt(sum((v - mean_s) ** 2 for v in all_vals) / max(1, len(all_vals))))
+            top_eid = max(raw_scores, key=lambda e: raw_scores[e])
+            top_raw = raw_scores[top_eid]
+
+            corr_bonus: dict[int, float] = defaultdict(float)
+            dialog_tag: dict[int, str] = {}
+            if (top_raw - mean_s) / std_s >= 2.1 and doc_details[top_eid]["matched_direct"]:
+                p_doc = self._docs[top_eid]
+                p_vec, p_norm = p_doc["rare_vec"], p_doc["rare_norm"]
+                if p_vec:
+                    for eid, d in self._docs.items():
+                        if eid != top_eid and eid not in excluded_ids and eid in raw_scores and d["salience"] >= 0.30:
+                            d_vec = d["rare_vec"]
+                            dot_ctx = sum(val * d_vec[st] for st, val in p_vec.items() if st in d_vec and st not in q_stem_set)
+                            if dot_ctx > 0:
+                                piv_m = 1.45 if (d["is_pivot"] and eid > top_eid) else 1.0
+                                corr_bonus[eid] += piv_m * 0.45 * top_raw * (dot_ctx / (p_norm * d["rare_norm"]))
+
+                sess_ids = self._sess_ordered_ids.get(p_doc["session_id"], [])
+                if top_eid in sess_ids:
+                    pos = sess_ids.index(top_eid)
+                    best_nb, best_val = 0, 0.0
+                    for direction in (-1, 1):
+                        steps, cur = 0, pos + direction
+                        while 0 <= cur < len(sess_ids) and steps < 2:
+                            nb_eid = sess_ids[cur]
+                            cur += direction
+                            nb_doc = self._docs[nb_eid]
+                            if nb_doc["word_count"] < 14 or nb_doc["salience"] < 0.35:
+                                continue
+                            steps += 1
+                            if nb_eid in excluded_ids:
+                                continue
+                            decay = 0.90 if steps == 1 else 0.72
+                            dot_nb = sum(val * nb_doc["rare_vec"].get(st, 0.0) for st, val in p_vec.items())
+                            cos_nb = (dot_nb / (p_norm * nb_doc["rare_norm"])) if p_vec else 0.0
+                            nb_piv = 1.22 if nb_doc["is_pivot"] else 1.0
+                            val = decay * nb_piv * (0.44 * top_raw + 0.45 * raw_scores.get(nb_eid, 0.0) + 0.35 * top_raw * cos_nb)
+                            if val > best_val:
+                                best_val, best_nb = val, nb_eid
+                    if best_nb and best_val >= 1.2:
+                        corr_bonus[best_nb] = max(corr_bonus[best_nb], best_val)
+                        dialog_tag[best_nb] = f"turn#{p_doc['turn_num']}->dialog"
+
+            scored_items: list[dict[str, Any]] = []
+            for eid in set(raw_scores) | set(corr_bonus):
+                d = self._docs[eid]
+                det = doc_details.get(eid, {"matched_direct": [], "matched_q_stems": set(), "spread_hits": []})
+                total_sig = raw_scores.get(eid, 0.0) + corr_bonus.get(eid, 0.0)
+                if total_sig < 0.90:
+                    continue
+                activation = (
+                    total_sig + 0.35 * self._actr_base_level(eid, now_ts)
+                    + (0.55 if d["has_intention"] else 0.0)
+                    + (0.85 if (d["is_pivot"] and det["matched_direct"]) else 0.0)
+                )
+                if activation < self.FAINT_THRESHOLD:
+                    continue
+                assocs = [f"{v}->{s}" for (s, v, _w) in det["spread_hits"][:6]]
+                if eid in dialog_tag and not det["matched_direct"] and not assocs:
+                    assocs.append(dialog_tag[eid])
+                scored_items.append(
+                    {
+                        "episode_id": eid, "ts_epoch": d["ts_epoch"], "ts_utc": d["ts_utc"],
+                        "age": format_age(now_ts - d["ts_epoch"]), "session_id": d["session_id"],
+                        "workspace": d["workspace"], "turn_num": d["turn_num"], "kind": d["kind"],
+                        "has_intention": d["has_intention"], "is_pivot": d["is_pivot"], "is_roadmap": d["is_roadmap"],
+                        "activation": round(activation, 3),
+                        "strength": "vivid" if activation >= self.VIVID_THRESHOLD else "faint",
+                        "matched_direct": det["matched_direct"], "matched_q_stems": det["matched_q_stems"],
+                        "matched_spread_terms": [s for (s, _v, _w) in det["spread_hits"][:6]],
+                        "matched_associations": assocs, "is_dialog_partner": eid in dialog_tag,
+                        "raw_text": d["text"],
+                    }
+                )
+            if not scored_items:
+                return []
+
+            top_act = max(it["activation"] for it in scored_items)
+            if top_act >= 12.0:
+                scored_items = [it for it in scored_items if it["activation"] >= 0.23 * top_act or it["is_dialog_partner"]]
+
+            stem_cover: Counter[str] = Counter()
+            remaining, selected, used_tokens = list(scored_items), [], 0
+            rarest_st, _rw, rarest_idf, _rfz = max(q_stems, key=lambda x: x[2])
+            vivid_accessed: list[tuple[int, float]] = []
+
+            while remaining and len(selected) < max_results:
+                def _utility(it: dict[str, Any]) -> tuple[float, float]:
+                    qset: set[str] = it["matched_q_stems"]
+                    if not selected:
+                        return (it["activation"], it["ts_epoch"])
+                    if not qset:
+                        return (it["activation"] * (1.12 if it["is_dialog_partner"] else 0.85), it["ts_epoch"])
+                    tot_w = sum(term_weights.get(st, 1.0) for st in qset)
+                    fresh_w = sum(
+                        term_weights.get(st, 1.0) * (1.0 if stem_cover[st] == 0 else (0.58 if stem_cover[st] == 1 else 0.30))
+                        for st in qset
+                    )
+                    mult = (fresh_w / tot_w) if tot_w > 0 else 0.75
+                    if it["is_dialog_partner"]:
+                        mult = max(mult, 0.98)
+                    if it["is_pivot"] and rarest_idf >= 2.0 and rarest_st in qset:
+                        mult = max(mult, 1.08)
+                    return (it["activation"] * mult, it["ts_epoch"])
+
+                best_it = max(remaining, key=_utility)
+                remaining.remove(best_it)
+
+                direct_set = set(best_it["matched_direct"])
+                focus_set = direct_set | set(best_it["matched_spread_terms"])
+                is_note = best_it["kind"] == "note"
+                max_c = min(650, max(180, (token_budget - 16) * 4)) if is_note else (380 if best_it["strength"] == "vivid" else 210)
+                max_s = 8 if is_note else (5 if best_it["strength"] == "vivid" else 2)
+                excerpt = extract_salient_excerpt(best_it["raw_text"], focus_set, max_s, max_c, direct_set, term_weights)
+                est_tok = max(12, len(excerpt) // 4 + 16)
+                if selected and used_tokens + est_tok > token_budget:
+                    excerpt = extract_salient_excerpt(
+                        best_it["raw_text"], focus_set, 6 if is_note else 2, 480 if is_note else 190, direct_set, term_weights
+                    )
+                    est_tok = max(12, len(excerpt) // 4 + 14)
+                    if used_tokens + est_tok > token_budget:
                         continue
-                    if item_direct and any(
-                        s == sess and abs(tnum - tn) <= 4 and item_direct.issubset(prev_d)
-                        for (s, tn, prev_d) in covered_windows
-                    ):
-                        continue
 
-                direct_focus_set = set(item["matched_direct"])
-                focus_set = direct_focus_set | set(item["matched_spread_terms"])
-                if is_note:
-                    note_char_cap = min(650, max(180, (token_budget - 16) * 4))
-                    excerpt = extract_salient_excerpt(
-                        item["raw_text"],
-                        focus_terms=focus_set,
-                        max_sentences=8,
-                        max_chars=note_char_cap,
-                        direct_terms=direct_focus_set,
-                    )
-                elif item["strength"] == "vivid":
-                    next_row = con.execute(
-                        "SELECT id, text FROM episodes WHERE session_id = ? AND turn_num = ? AND salience >= 0.35 LIMIT 1",
-                        (sess, tnum + 1),
-                    ).fetchone()
-                    combined = item["raw_text"]
-                    if next_row and int(next_row["id"]) not in excluded_ids and len(combined) < 240:
-                        combined = combined + " | Next turn: " + str(next_row["text"])
-                    excerpt = extract_salient_excerpt(
-                        combined,
-                        focus_terms=focus_set,
-                        max_sentences=5,
-                        max_chars=380,
-                        direct_terms=direct_focus_set,
-                    )
-                else:
-                    excerpt = extract_salient_excerpt(
-                        item["raw_text"],
-                        focus_terms=focus_set,
-                        max_sentences=2,
-                        max_chars=210,
-                        direct_terms=direct_focus_set,
-                    )
+                best_it["excerpt"] = excerpt
+                selected.append(best_it)
+                used_tokens += est_tok
+                for st in best_it["matched_q_stems"]:
+                    stem_cover[st] += 1
+                if best_it["strength"] == "vivid":
+                    vivid_accessed.append((best_it["episode_id"], now_ts))
+                    self._access_ts[best_it["episode_id"]].insert(0, now_ts)
 
-                est_tokens = max(12, len(excerpt) // 4 + 16)
-                if selected and (used_tokens + est_tokens > token_budget):
-                    fallback_chars = 480 if is_note else 200
-                    fallback_sents = 6 if is_note else 2
-                    excerpt = extract_salient_excerpt(
-                        item["raw_text"],
-                        focus_terms=focus_set,
-                        max_sentences=fallback_sents,
-                        max_chars=fallback_chars,
-                        direct_terms=direct_focus_set,
-                    )
-                    if not is_note:
-                        item["strength"] = "faint"
-                    est_tokens = max(12, len(excerpt) // 4 + 14)
-                    if used_tokens + est_tokens > token_budget:
-                        continue
-
-                item["excerpt"] = excerpt
-                selected.append(item)
-                used_tokens += est_tokens
-                covered_windows.append((sess, tnum, item_direct))
-
-                if item["strength"] == "vivid":
-                    con.execute(
-                        "INSERT INTO access_history(episode_id, ts_epoch) VALUES (?, ?)",
-                        (item["episode_id"], now_ts),
-                    )
-
-            # Render chronologically (oldest -> newest) when not explicitly inspecting raw scores?
-            # Wait: keep activation order on `recall_associative` API, and let `format_associative_block`
-            # present them chronologically (`oldest -> newest`) so `LATEST-PIVOT` always lands at peak recency!
+            if vivid_accessed:
+                con.executemany("INSERT INTO access_history(episode_id, ts_epoch) VALUES (?, ?)", vivid_accessed)
             return selected
 
     def unspool_episode(
-        self,
-        episode_id: int,
-        before: int = 2,
-        after: int = 6,
-        now_epoch: float | None = None,
+        self, episode_id: int, before: int = 2, after: int = 6, now_epoch: float | None = None
     ) -> list[dict[str, Any]]:
-        """Unspool the contiguous chronological human episode around `episode_id`."""
         now_ts = float(now_epoch if now_epoch is not None else time.time())
         with self._connect() as con:
-            anchor = con.execute(
-                "SELECT id, session_id, turn_num FROM episodes WHERE id = ?",
-                (episode_id,),
-            ).fetchone()
+            anchor = con.execute("SELECT id, session_id, turn_num FROM episodes WHERE id = ?", (episode_id,)).fetchone()
             if not anchor:
                 return []
-
-            sess = str(anchor["session_id"])
-            tnum = int(anchor["turn_num"])
+            sess, tnum = str(anchor["session_id"]), int(anchor["turn_num"])
             rows = con.execute(
-                """
-                SELECT id, ts_epoch, ts_utc, session_id, workspace, turn_num, kind, text,
-                       has_intention, is_pivot, is_roadmap
-                FROM episodes
-                WHERE session_id = ? AND turn_num BETWEEN ? AND ?
-                ORDER BY turn_num ASC, id ASC
-                """,
+                "SELECT id, ts_epoch, ts_utc, session_id, workspace, turn_num, kind, text, "
+                "has_intention, is_pivot, is_roadmap FROM episodes WHERE session_id = ? AND turn_num BETWEEN ? AND ? "
+                "ORDER BY turn_num ASC, id ASC",
                 (sess, max(1, tnum - before), tnum + after),
             ).fetchall()
-
-            con.execute(
-                "INSERT INTO access_history(episode_id, ts_epoch) VALUES (?, ?)",
-                (episode_id, now_ts),
-            )
-
+            con.execute("INSERT INTO access_history(episode_id, ts_epoch) VALUES (?, ?)", (episode_id, now_ts))
+            self._access_ts[episode_id].insert(0, now_ts)
             return [
                 {
-                    "episode_id": int(r["id"]),
-                    "is_anchor": int(r["id"]) == episode_id,
-                    "ts_utc": str(r["ts_utc"]),
-                    "age": format_age(now_ts - float(r["ts_epoch"])),
-                    "session_id": str(r["session_id"]),
-                    "workspace": str(r["workspace"]),
-                    "turn_num": int(r["turn_num"]),
-                    "kind": str(r["kind"]),
-                    "has_intention": bool(r["has_intention"]),
-                    "is_pivot": bool(r["is_pivot"]),
-                    "is_roadmap": bool(r["is_roadmap"]),
-                    "text": str(r["text"]),
+                    "episode_id": int(r["id"]), "is_anchor": int(r["id"]) == episode_id, "ts_utc": str(r["ts_utc"]),
+                    "age": format_age(now_ts - float(r["ts_epoch"])), "session_id": str(r["session_id"]),
+                    "workspace": str(r["workspace"]), "turn_num": int(r["turn_num"]), "kind": str(r["kind"]),
+                    "has_intention": bool(r["has_intention"]), "is_pivot": bool(r["is_pivot"]),
+                    "is_roadmap": bool(r["is_roadmap"]), "text": str(r["text"]),
                 }
                 for r in rows
             ]
 
     def search_episodes(
-        self,
-        query: str = "",
-        last: int = 10,
-        turn: int = 0,
-        session_id: str = "",
+        self, query: str = "", last: int = 10, turn: int = 0, session_id: str = ""
     ) -> list[dict[str, Any]]:
-        """Search verbatim human episodes in SQLite chronologically (for `recall --query` / `--last`)."""
-        clauses: list[str] = []
-        params: list[Any] = []
+        clauses, params = [], []
         if turn > 0:
             clauses.append("turn_num = ?")
             params.append(turn)
@@ -1158,34 +831,16 @@ class AssociativeMemoryStore:
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as con:
             rows = con.execute(
-                f"""
-                SELECT id, ts_epoch, ts_utc, session_id, workspace, turn_num, kind, text
-                FROM episodes
-                {where_sql}
-                ORDER BY ts_epoch ASC, id ASC
-                """,
+                f"SELECT id, ts_epoch, ts_utc, session_id, workspace, turn_num, kind, text FROM episodes {where_sql} ORDER BY ts_epoch ASC, id ASC",
                 tuple(params),
             ).fetchall()
-
         rx = re.compile(query, re.IGNORECASE) if query else None
-        results: list[dict[str, Any]] = []
-        for r in rows:
-            txt = str(r["text"])
-            if rx and not rx.search(txt):
-                continue
-            results.append(
-                {
-                    "episode_id": int(r["id"]),
-                    "turn": int(r["turn_num"]),
-                    "ts_epoch": float(r["ts_epoch"]),
-                    "ts_utc": str(r["ts_utc"]),
-                    "session_id": str(r["session_id"]),
-                    "workspace": str(r["workspace"]),
-                    "kind": str(r["kind"]),
-                    "text": txt,
-                }
-            )
-        if last > 0:
-            results = results[-last:]
-        return results
-
+        results = [
+            {
+                "episode_id": int(r["id"]), "turn": int(r["turn_num"]), "ts_epoch": float(r["ts_epoch"]),
+                "ts_utc": str(r["ts_utc"]), "session_id": str(r["session_id"]), "workspace": str(r["workspace"]),
+                "kind": str(r["kind"]), "text": str(r["text"]),
+            }
+            for r in rows if not rx or rx.search(str(r["text"]))
+        ]
+        return results[-last:] if last > 0 else results

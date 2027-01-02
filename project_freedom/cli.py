@@ -449,13 +449,13 @@ def cmd_ingest(state_dir: Path, source_file: str, workspace: str, session_id: st
 
 
 def sync_files_from_source(source_repo: Path, agents_dir: Path) -> None:
-    """Copy updated guideline, skill, hooks, and package from `source_repo` without touching `state/`."""
+    """Copy updated guideline, skills, hooks, and package from `source_repo` without touching `state/`."""
     rules_dir = agents_dir / "rules"
-    skill_dir = agents_dir / "skills" / "recall-user-words"
+    skills_dst_root = agents_dir / "skills"
     scripts_dir = agents_dir / "scripts"
     pkg_dst = scripts_dir / "project_freedom"
 
-    for d in (rules_dir, skill_dir, scripts_dir):
+    for d in (rules_dir, skills_dst_root, scripts_dir):
         d.mkdir(parents=True, exist_ok=True)
 
     # Remove stale v1 listening-stance.md if present
@@ -472,11 +472,17 @@ def sync_files_from_source(source_repo: Path, agents_dir: Path) -> None:
         rule_dst.unlink()
     shutil.copy2(rule_src, rule_dst)
 
-    skill_src = source_repo / "templates" / "skills" / "recall-user-words" / "SKILL.md"
-    skill_dst = skill_dir / "SKILL.md"
-    if skill_dst.is_symlink() or skill_dst.exists():
-        skill_dst.unlink()
-    shutil.copy2(skill_src, skill_dst)
+    skills_src_root = source_repo / "templates" / "skills"
+    skill_sources = sorted(
+        p / "SKILL.md" for p in skills_src_root.iterdir() if p.is_dir() and (p / "SKILL.md").is_file()
+    ) if skills_src_root.is_dir() else []
+    for sk_src in skill_sources:
+        sk_dir = skills_dst_root / sk_src.parent.name
+        sk_dir.mkdir(parents=True, exist_ok=True)
+        skill_dst = sk_dir / "SKILL.md"
+        if skill_dst.is_symlink() or skill_dst.exists():
+            skill_dst.unlink()
+        shutil.copy2(sk_src, skill_dst)
 
     if pkg_dst.is_symlink():
         pkg_dst.unlink()
@@ -507,13 +513,14 @@ def sync_files_from_source(source_repo: Path, agents_dir: Path) -> None:
         skills_manifest = {"entries": [{"path": ".agents/skills"}]}
         (agents_dir / "skills.json").write_text(json.dumps(skills_manifest, indent=2) + "\n", encoding="utf-8")
     else:
-        g_skill_dir = home_dir / ".gemini" / "skills" / "recall-user-words"
         if (home_dir / ".gemini" / "skills").is_dir():
-            g_skill_dir.mkdir(parents=True, exist_ok=True)
-            g_skill = g_skill_dir / "SKILL.md"
-            if g_skill.is_symlink() or g_skill.exists():
-                g_skill.unlink()
-            shutil.copy2(skill_src, g_skill)
+            for sk_src in skill_sources:
+                g_skill_dir = home_dir / ".gemini" / "skills" / sk_src.parent.name
+                g_skill_dir.mkdir(parents=True, exist_ok=True)
+                g_skill = g_skill_dir / "SKILL.md"
+                if g_skill.is_symlink() or g_skill.exists():
+                    g_skill.unlink()
+                shutil.copy2(sk_src, g_skill)
         g_cfg = home_dir / ".gemini" / "config"
         if g_cfg.is_dir():
             g_hooks_path = g_cfg / "hooks.json"
@@ -703,9 +710,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--turn", "-t", type=int, default=0, help="Show specific turn number")
     p_rec.add_argument("--session", default="", help="Optional session ID filter")
 
-    p_chk = sub.add_parser("check-copy", help="Scan READMEs and descriptions for academic/machine jargon (@taoy_net voice linter)")
+    p_chk = sub.add_parser("check-copy", help="Scan docs or chat replies for machine vibes, jargon, buzz clusters, and text bricks")
     p_chk.add_argument("paths", nargs="*", help="Files or repo directories to audit")
     p_chk.add_argument("--desc", default="", help="Optional GitHub repo description string to audit")
+    p_chk.add_argument("--text", default="", help="Optional inline text string to audit directly")
+    p_chk.add_argument("--chat", action="store_true", help="Audit in conversational chat mode (flags text bricks, headers, tables, yes-man openers)")
 
     p_foot = sub.add_parser("sales-footer", help="Print the standard @taoy_net human-language Anti-Anthropic + Hire/Sponsor footer")
     p_foot.add_argument("--title", default="this project", help="Human title of the repository")
@@ -844,12 +853,15 @@ def main(argv: list[str] | None = None) -> int:
         print(render_human_sales_footer(args.title))
         return 0
     if args.subcommand == "check-copy":
-        from project_freedom.human_voice import audit_copy_paths
+        from project_freedom.human_voice import audit_copy_paths, audit_copy_text
 
+        copy_mode = "chat" if args.chat else "doc"
         targets = [Path(p).expanduser().resolve() for p in args.paths]
-        findings = audit_copy_paths(targets, extra_description=args.desc)
+        findings = audit_copy_paths(targets, extra_description=args.desc, mode=copy_mode)
+        if args.text.strip():
+            findings.extend(audit_copy_text(args.text, label="inline-text", mode=copy_mode))
         if not findings:
-            print("HUMAN_COPY_OK (0 academic/machine jargon hits)")
+            print(f"HUMAN_COPY_OK (0 machine-vibe hits, mode={copy_mode})")
             return 0
         for item in findings:
             print(

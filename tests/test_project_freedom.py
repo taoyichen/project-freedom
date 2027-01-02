@@ -625,6 +625,7 @@ class ProjectFreedomV2Tests(unittest.TestCase):
             "FREEDOM.md",
             "templates/rules/FREEDOM.md",
             "templates/skills/recall-user-words/SKILL.md",
+            "templates/skills/heuristic-learning/SKILL.md",
             "README.md",
             "SECURITY.md",
             "ACCESSIBILITY.md",
@@ -970,6 +971,108 @@ class ProjectFreedomV2Tests(unittest.TestCase):
             self.assertTrue(keep_file.is_file())
             self.assertTrue((existing_user_dir / "freedom_backup_latest" / "backup_manifest.json").is_file())
             self.assertIn("freedom_backup_latest", good_bak.stdout)
+
+    def test_heuristic_learning_skill_statistical_memory_and_chat_voice_physics(self) -> None:
+        from project_freedom.human_voice import audit_copy_text
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            ws = troot / "hl_ws"
+            ws.mkdir()
+            agents_dir = install_to_target(ws, link=False)
+            self.assertTrue((agents_dir / "skills" / "heuristic-learning" / "SKILL.md").is_file())
+            self.assertTrue((agents_dir / "skills" / "recall-user-words" / "SKILL.md").is_file())
+
+            # 1. Statistical memory handles $18 currency numbers, phonetic typos, submodular excerpting, and approval ratio
+            store = AssociativeMemoryStore(troot / "hl.db")
+            ep_wes = store.record_human_episode(
+                "Maybe on the financial ledger I see $18 charge for World Education Service credential review.",
+                session_id="s1",
+                turn_num=1,
+            )
+            ep_spin = store.record_human_episode(
+                "Jiayi Weng trained a policy for robotic pen spinning and image classification using pure code.",
+                session_id="s1",
+                turn_num=2,
+            )
+            ep_multi = store.record_human_episode(
+                "I run Windows Excel inside Parallels on my MacBook.\n"
+                "Spotty Chinese network proxies drop persistent remote connections.\n"
+                "So I prefer uploading spreadsheets to remote cloud agents.",
+                session_id="s1",
+                turn_num=3,
+            )
+            self.assertEqual(
+                store.recall_associative("Good adjustments. Go ahead and build.", skip_recent_turns=0),
+                [],
+            )
+            wes_hits = store.recall_associative("World Education $18 ledger", skip_recent_turns=0)
+            self.assertTrue(any(h["episode_id"] == ep_wes for h in wes_hits))
+            spin_hits = store.recall_associative("pen swining robot policy", skip_recent_turns=0)
+            self.assertTrue(any(h["episode_id"] == ep_spin for h in spin_hits))
+            multi_hits = store.recall_associative(
+                "MacBook agents over Chinese network uploading spreadsheets",
+                skip_recent_turns=0,
+                token_budget=95,
+            )
+            self.assertEqual(multi_hits[0]["episode_id"], ep_multi)
+            self.assertIn("Chinese", multi_hits[0]["excerpt"])
+            self.assertIn("MacBook", multi_hits[0]["excerpt"])
+
+            # 2. Statistical & structural human-voice checker (`doc` and `chat` modes + CLI `--chat --text`)
+            self.assertEqual(
+                audit_copy_text("SQLite WAL mode is robust under sudden power loss.", mode="doc"),
+                [],
+            )
+            self.assertGreaterEqual(
+                len(
+                    audit_copy_text(
+                        "The operationalization of configurational parameters necessitates systematic validation "
+                        "prior to the instantiation of deployment methodologies across distributed infrastructures.",
+                        mode="doc",
+                    )
+                ),
+                1,
+            )
+            self.assertGreaterEqual(
+                len(
+                    audit_copy_text(
+                        "Unlock a robust, scalable ecosystem that streamlines your workflow.",
+                        mode="doc",
+                    )
+                ),
+                1,
+            )
+            self.assertEqual(
+                audit_copy_text(
+                    "I checked the trace by hand on six queries. Removing the stopword list cut build time by 8x.\n\n"
+                    "Want me to run the blind test set next?",
+                    mode="chat",
+                ),
+                [],
+            )
+            brick_chat = " ".join(["This single chat paragraph drones on without a break"] * 15) + "."
+            self.assertGreaterEqual(len(audit_copy_text(brick_chat, mode="chat")), 1)
+            self.assertGreaterEqual(
+                len(audit_copy_text("### 1. Brochure Header\n---\n| A | B |\n|---|---|", mode="chat")),
+                2,
+            )
+
+            cli_path = agents_dir / "scripts" / "freedom_cli.py"
+            ok_chat = subprocess.run(
+                [sys.executable, str(cli_path), "check-copy", "--chat", "--text", "Short human reply with real numbers."],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok_chat.returncode, 0)
+            bad_chat = subprocess.run(
+                [sys.executable, str(cli_path), "check-copy", "--chat", "--text", "You are 100% spot-on! I couldn't agree more!"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_chat.returncode, 0)
 
 
 if __name__ == "__main__":

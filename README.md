@@ -16,7 +16,8 @@ Most AI agent "frameworks" actually make models worse:
 - **Do It By Hand First, One by One (No Lazy Batching):** Touch the real terminal, API, spreadsheet, database query, or model weights by hand **one item at a time** and read the raw output before touching the next. If the agent can't touch something by hand yet, it builds **only** the smallest manual probe first, operates it turn-by-turn, talks with you about what happened, and automates **last** from what actually worked.
 - **Memory That Works Like a Human Brain (Only Your Words, Never AI Slop):** Saves **only** what you (the human) typed or noted in a local SQLite database across every chat and repo. Like remembering a forgotten grocery list the moment someone mentions milk, it brings back relevant past details (and unfinished *"don't forget to..."* tasks) in under 320 tokens—and injects `0` tokens when nothing matches.
 - **1-Command Secret-Scrubbed Private Backups (`backup`):** Snapshots your full transcripts (both your words and full assistant/tool logs), SQLite databases, uncommitted git diffs, reports, and `/tmp` scratch work, strips tokens/keys (`gitleaks`-verified), and pushes **only** to verified-private GitHub and owner-only Google Drive—hard-aborting if a target is public or shared.
-- **Built-In Machine-Jargon Killer (`check-copy` & `sales-footer`):** Scans your public `README.md` files and GitHub descriptions to catch and strip academic buzzwords so your repos read like a sharp human wrote them.
+- **Built-In Machine-Jargon & Text-Brick Killer (`check-copy` & `sales-footer`):** Scans public `README.md` files, GitHub descriptions, and chat replies (`--chat`) to catch academic jargon, stacked corporate buzzwords, nominalization soup, and 200-word chat text bricks.
+- **Repeatable Heuristic Learning Skill (`templates/skills/heuristic-learning/SKILL.md`):** Teaches agents to replace brittle word blacklists and `if-else` hacks with compact corpus statistics, trajectory delta ledgers (`fixed / regressed / still_failing`), two-tweak structural pivots, post-win code compression, and sealed blind tests.
 
 ---
 
@@ -62,8 +63,9 @@ python3 .agents/scripts/freedom_cli.py note "Buy eggs and milk after finishing t
 # 7. Scrub secrets and back up full transcripts, SQLite DBs, uncommitted diffs & scratch files privately:
 python3 .agents/scripts/freedom_cli.py backup --github-repo owner/private-vault --gdrive-folder-id FOLDER_ID
 
-# 8. Check any README.md for academic/corporate machine buzzwords before publishing:
+# 8. Check any README.md (or an inline chat reply with --chat) for machine vibes before shipping:
 python3 .agents/scripts/freedom_cli.py check-copy README.md --desc "Make your AI coding agent less stupid."
+python3 .agents/scripts/freedom_cli.py check-copy --chat --text "Short human reply with concrete numbers."
 ```
 
 ---
@@ -72,12 +74,13 @@ python3 .agents/scripts/freedom_cli.py check-copy README.md --desc "Make your AI
 
 | File | What It Does For You |
 | :--- | :--- |
-| [`FREEDOM.md`](FREEDOM.md) | 25-line human-first engineering rule file (no personas, do it by hand one by one, plain human talk, private full backups). |
+| [`FREEDOM.md`](FREEDOM.md) | Human-first engineering rule file (no personas, do it by hand one by one, Heuristic Learning over word blacklists, short human replies, private full backups). |
+| [`templates/skills/heuristic-learning/SKILL.md`](templates/skills/heuristic-learning/SKILL.md) | Repeatable six-step Heuristic Learning skill (dev vs. sealed blind test, contrastive failure traces, two-tweak structural pivot, post-win compression). |
 | [`install.py`](install.py) | 1-command installer supporting live symlinks (`--link`), workspace `.agents/skills.json`, and global `~` installs. |
-| [`project_freedom/memory.py`](project_freedom/memory.py) | Local SQLite human-only memory engine—fades old trivia naturally, boosts revisited or unfinished tasks, and links related topics and word families across sessions. |
+| [`project_freedom/memory.py`](project_freedom/memory.py) | Compact statistical SQLite human-only memory engine—weights terms by self-information (`-log p`), handles `$18` numbers and phonetic typos via 3-gram Dice matching, subtracts self-echoes, and covers distinct facts greedily. |
 | [`project_freedom/engine.py`](project_freedom/engine.py) | Hook runner (`PreInvocation`, `PreToolUse`, `Stop`) that records your exact words, tracks active transcript paths, injects relevant past memories (`<= 320` tokens), and enforces `protect` fences. |
 | [`project_freedom/backup.py`](project_freedom/backup.py) | Secret-scrubbing full-transcript, SQLite snapshot, uncommitted git diff, and scratch backup engine with `gitleaks` scanning and private-only GitHub + Google Drive guards. |
-| [`project_freedom/human_voice.py`](project_freedom/human_voice.py) | Codified `@taoy_net` plain-English copy checker and standard Anti-Anthropic / Hire / Sponsor footer generator. |
+| [`project_freedom/human_voice.py`](project_freedom/human_voice.py) | Statistical & structural `@taoy_net` plain-English copy and chat checker plus standard Anti-Anthropic / Hire / Sponsor footer generator. |
 | [`project_freedom/cli.py`](project_freedom/cli.py) | Command-line tool (`status`, `pull`, `record`, `recall`, `pin`, `note`, `ingest`, `protect`, `unprotect`, `brake`, `backup`, `check-copy`, `sales-footer`). |
 
 Run the full test suite anytime in 1 second:

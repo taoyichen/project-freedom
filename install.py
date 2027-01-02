@@ -30,28 +30,34 @@ def install_to_target(
     scripts_dir = agents_dir / "scripts"
     pkg_dst = scripts_dir / "project_freedom"
     rules_dir = agents_dir / "rules"
-    skill_dir = agents_dir / "skills" / "recall-user-words"
+    skills_root_dst = agents_dir / "skills"
     state_dir = agents_dir / "state"
 
-    for d in (scripts_dir, rules_dir, skill_dir, state_dir):
+    for d in (scripts_dir, rules_dir, skills_root_dst, state_dir):
         d.mkdir(parents=True, exist_ok=True)
 
     # Remove stale v1 listening-stance.md rule so guidelines never duplicate on upgrade
     _remove_existing(rules_dir / "listening-stance.md")
 
     rule_src = REPO_ROOT / "FREEDOM.md"
-    skill_src = REPO_ROOT / "templates" / "skills" / "recall-user-words" / "SKILL.md"
+    skills_tpl_root = REPO_ROOT / "templates" / "skills"
+    skill_sources = sorted(
+        p / "SKILL.md" for p in skills_tpl_root.iterdir() if p.is_dir() and (p / "SKILL.md").is_file()
+    )
     pkg_src = REPO_ROOT / "project_freedom"
     cli_src = pkg_src / "cli.py"
 
     _remove_existing(rules_dir / "FREEDOM.md")
-    _remove_existing(skill_dir / "SKILL.md")
     _remove_existing(pkg_dst)
     _remove_existing(scripts_dir / "freedom_cli.py")
 
     if link:
         (rules_dir / "FREEDOM.md").symlink_to(rule_src)
-        (skill_dir / "SKILL.md").symlink_to(skill_src)
+        for sk_src in skill_sources:
+            sk_dst_dir = skills_root_dst / sk_src.parent.name
+            sk_dst_dir.mkdir(parents=True, exist_ok=True)
+            _remove_existing(sk_dst_dir / "SKILL.md")
+            (sk_dst_dir / "SKILL.md").symlink_to(sk_src)
         pkg_dst.symlink_to(pkg_src, target_is_directory=True)
         # Write a thin wrapper script for freedom_cli.py so SCRIPT_DIR resolves inside <target>/.agents/scripts/
         wrapper = (
@@ -71,7 +77,11 @@ def install_to_target(
         (scripts_dir / "freedom_cli.py").chmod(0o755)
     else:
         shutil.copy2(rule_src, rules_dir / "FREEDOM.md")
-        shutil.copy2(skill_src, skill_dir / "SKILL.md")
+        for sk_src in skill_sources:
+            sk_dst_dir = skills_root_dst / sk_src.parent.name
+            sk_dst_dir.mkdir(parents=True, exist_ok=True)
+            _remove_existing(sk_dst_dir / "SKILL.md")
+            shutil.copy2(sk_src, sk_dst_dir / "SKILL.md")
         shutil.copytree(
             pkg_src,
             pkg_dst,
@@ -127,13 +137,14 @@ def install_to_target(
     else:
         gemini_dir = home_dir / ".gemini"
         if (gemini_dir / "skills").is_dir():
-            g_skill_dir = gemini_dir / "skills" / "recall-user-words"
-            g_skill_dir.mkdir(parents=True, exist_ok=True)
-            _remove_existing(g_skill_dir / "SKILL.md")
-            if link:
-                (g_skill_dir / "SKILL.md").symlink_to(skill_src)
-            else:
-                shutil.copy2(skill_src, g_skill_dir / "SKILL.md")
+            for sk_src in skill_sources:
+                g_skill_dir = gemini_dir / "skills" / sk_src.parent.name
+                g_skill_dir.mkdir(parents=True, exist_ok=True)
+                _remove_existing(g_skill_dir / "SKILL.md")
+                if link:
+                    (g_skill_dir / "SKILL.md").symlink_to(sk_src)
+                else:
+                    shutil.copy2(sk_src, g_skill_dir / "SKILL.md")
         if (gemini_dir / "config").is_dir():
             g_cfg = gemini_dir / "config"
             g_hooks_path = g_cfg / "hooks.json"

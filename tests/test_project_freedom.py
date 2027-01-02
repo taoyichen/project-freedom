@@ -617,11 +617,24 @@ class ProjectFreedomV2Tests(unittest.TestCase):
         from project_freedom.human_voice import audit_copy_text, render_human_sales_footer
 
         freedom_txt = (REPO_ROOT / "FREEDOM.md").read_text(encoding="utf-8")
+        template_freedom_txt = (REPO_ROOT / "templates" / "rules" / "FREEDOM.md").read_text(encoding="utf-8")
+        self.assertEqual(freedom_txt, template_freedom_txt)
         self.assertIn("build ONLY the smallest manual tool or probe", freedom_txt)
-        self.assertEqual(audit_copy_text(freedom_txt, "FREEDOM.md"), [])
 
-        readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertEqual(audit_copy_text(readme_txt, "README.md"), [])
+        prose_files = (
+            "FREEDOM.md",
+            "templates/rules/FREEDOM.md",
+            "templates/skills/recall-user-words/SKILL.md",
+            "README.md",
+            "SECURITY.md",
+            "ACCESSIBILITY.md",
+            "CONTRIBUTING.md",
+            "docs/accessible_attention_and_gate_overview.html",
+            "pyproject.toml",
+        )
+        for rel in prose_files:
+            txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertEqual(audit_copy_text(txt, rel), [], f"Unexpected jargon in {rel}")
 
         bad_hits = audit_copy_text("Our telecom-grade ACT-R spreading activation fixes sycophancy.", "bad.md")
         self.assertGreaterEqual(len(bad_hits), 3)
@@ -632,20 +645,330 @@ class ProjectFreedomV2Tests(unittest.TestCase):
 
     def test_zero_personal_paths_or_secrets_in_tracked_files(self) -> None:
         forbidden_leaks = (
-            "/home/antigravity",
-            "jetski_remote_agents",
-            "midyear-mason",
-            "gen-lang-client",
-            "35.232.254.16",
-            "screeps-gemma-autoresearch",
+            "/" + "home/",
+            "rclone-drive-" + "personal",
+            "screeps_freedom_" + "state",
+            "owui_" + "venv",
+            "jetski_" + "remote_agents",
+            "midyear-" + "mason",
+            "gen-lang-" + "client",
+            "35.232." + "254.16",
+            "screeps-gemma-" + "autoresearch",
         )
         for path in REPO_ROOT.rglob("*"):
-            if ".git" in path.parts or "__pycache__" in path.parts or path.name == "test_project_freedom.py":
+            if ".git" in path.parts or "__pycache__" in path.parts or ".pytest_cache" in path.parts:
                 continue
             if path.is_file():
                 content = path.read_text(encoding="utf-8", errors="replace")
                 for leak in forbidden_leaks:
                     self.assertNotIn(leak, content, f"Found environment leak '{leak}' in {path}")
+
+    def test_secret_scrubbed_full_backup_and_privacy_guards(self) -> None:
+        import sqlite3
+        from unittest import mock
+        from project_freedom.backup import (
+            build_full_backup_staging,
+            scrub_text_secrets,
+            verify_drive_item_owner_only,
+            verify_github_repo_is_private,
+        )
+
+        # 1. Secret scrubber strips OAuth tokens, PATs, API keys, and env secrets
+        fake_ya = "ya29." + ("a0AfFakeTok" * 2)
+        fake_gh = "ghp_" + ("123456abcde" * 2)
+        fake_rp = "rpa_" + ("FakeRunpod" * 3)
+        fake_sk = "sk-" + ("FakeKeyVal" * 3)
+        dirty = f"tok={fake_ya} pat={fake_gh} env=SUPER_SECRET_CUSTOM_VAL_99"
+        clean = scrub_text_secrets(dirty, extra_secrets=["SUPER_SECRET_CUSTOM_VAL_99"])
+        self.assertNotIn("ya29.", clean)
+        self.assertNotIn("ghp_", clean)
+        self.assertNotIn("SUPER_SECRET_CUSTOM_VAL_99", clean)
+        self.assertIn("[REDACTED_GOOGLE_ACCESS_TOKEN]", clean)
+        self.assertIn("[REDACTED_GITHUB_TOKEN]", clean)
+        self.assertIn("[REDACTED_ENV_SECRET]", clean)
+
+        # 2. Full backup staging snapshots SQLite DBs (with auth tables wiped + VACUUM), exports Open WebUI chats,
+        #    captures registered session transcripts, skips .env/.drive_access_token, and scrubs logs
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            st_dir = troot / "state"
+            st_dir.mkdir()
+            mem_db = troot / "memory.db"
+            store = AssociativeMemoryStore(mem_db)
+            store.record_human_episode(text="Save full transcript and DB snapshots privately", session_id="s1", workspace="ws", turn_num=1)
+
+            reg_log_dir = troot / "custom_session_logs"
+            reg_log_dir.mkdir()
+            (reg_log_dir / "transcript.jsonl").write_text(
+                json.dumps({"role": "user", "text": "compact turn"}) + "\n",
+                encoding="utf-8",
+            )
+            (reg_log_dir / "transcript_full.jsonl").write_text(
+                json.dumps({"role": "assistant", "text": f"full step {fake_gh}"}) + "\n",
+                encoding="utf-8",
+            )
+            (st_dir / "active_sessions.json").write_text(
+                json.dumps(
+                    {
+                        "sessions": {
+                            "sess-live": {
+                                "session_id": "sess-live",
+                                "workspace": "ws",
+                                "transcript_path": str(reg_log_dir / "transcript.jsonl"),
+                                "artifact_dir": "",
+                                "cwd": str(troot),
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            extra = troot / "work_scratch"
+            extra.mkdir()
+            (extra / ".drive_access_token").write_text(fake_ya, encoding="utf-8")
+            (extra / "probe.log").write_text(f"assistant output with token {fake_rp}", encoding="utf-8")
+
+            owui_db = extra / "webui.db"
+            conn = sqlite3.connect(str(owui_db))
+            conn.execute("CREATE TABLE chat (id TEXT PRIMARY KEY, title TEXT, chat TEXT)")
+            conn.execute("CREATE TABLE auth (id TEXT PRIMARY KEY, password TEXT)")
+            conn.execute("INSERT INTO auth VALUES ('u1', 'hashed_secret_pw')")
+            conn.execute(
+                "INSERT INTO chat VALUES (?, ?, ?)",
+                ("c1", "Surgical Trial", json.dumps({"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": f"full reply {fake_sk}"}]})),
+            )
+            conn.commit()
+            conn.close()
+
+            stage_out = troot / "staged"
+            manifest = build_full_backup_staging(
+                stage_out,
+                state_dir=st_dir,
+                memory_db_path=mem_db,
+                extra_roots=[extra],
+                include_gemini_brain=False,
+                include_tmp=False,
+            )
+            self.assertEqual(manifest["exported_open_webui_chats"], 1)
+            self.assertGreaterEqual(len(manifest["snapshotted_sqlite_databases"]), 2)
+            self.assertFalse(any(p.name == ".drive_access_token" for p in stage_out.rglob("*")))
+            scrubbed_log = next(stage_out.rglob("probe.log")).read_text(encoding="utf-8")
+            self.assertNotIn("rpa_FakeRunpod", scrubbed_log)
+            exported_chat = next(stage_out.rglob("*_full_chats.jsonl")).read_text(encoding="utf-8")
+            self.assertIn("full reply", exported_chat)
+            self.assertNotIn("sk-FakeKey", exported_chat)
+
+            # Verify auth table was wiped and VACUUM left snapshot passing integrity_check
+            snap_webui = next(stage_out.rglob("*webui.db"))
+            scon = sqlite3.connect(str(snap_webui))
+            self.assertEqual(scon.execute("SELECT COUNT(*) FROM auth").fetchone()[0], 0)
+            self.assertEqual(scon.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            scon.close()
+
+            # Verify registered transcript.jsonl AND sibling transcript_full.jsonl were captured & scrubbed
+            reg_full = next((stage_out / "transcripts" / "registered_sessions").glob("*transcript_full.jsonl"))
+            self.assertNotIn("ghp_", reg_full.read_text(encoding="utf-8"))
+
+        # 3. Hard privacy guards reject public GitHub repos and shared Drive folders
+        fake_pub = subprocess.CompletedProcess(
+            args=["gh"], returncode=0, stdout=json.dumps({"nameWithOwner": "u/pub", "isPrivate": False, "visibility": "PUBLIC"}), stderr=""
+        )
+        with mock.patch("subprocess.run", return_value=fake_pub):
+            with self.assertRaises(RuntimeError):
+                verify_github_repo_is_private("u/pub")
+
+        with mock.patch(
+            "project_freedom.backup._drive_json",
+            return_value=({"id": "f1", "name": "SharedFolder", "shared": True, "permissions": [{"role": "owner"}, {"role": "reader"}]}, {}),
+        ):
+            with self.assertRaises(RuntimeError):
+                verify_drive_item_owner_only("dummy_tok", "f1")
+
+    def test_regressions_cross_session_stems_unprotect_record_stop_pull_and_safe_backup(self) -> None:
+        from project_freedom.engine import handle_stop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+
+            # 1. Cross-session recall is NEVER blinded when returning to an older session ID,
+            #    and derived word families (`censorship`<->`censored`, `surgery`<->`surgical`,
+            #    `immigration`<->`immigrate`, `anatomy`<->`anatomical`, `finance`<->`financial`,
+            #    `transactions`<->`transactional`, `understanding`<->`understand`) match cleanly.
+            mem_db = troot / "cross.db"
+            store = AssociativeMemoryStore(mem_db)
+            store.record_human_episode("Early chat turn one about Screeps scouts.", session_id="s_old", turn_num=1)
+            store.record_human_episode("Early chat turn two about Screeps ramparts.", session_id="s_old", turn_num=2)
+            ep_newer_other_sess = store.record_human_episode(
+                "Censorship layers damage model weight surgery, anatomical knowledge, financial spreadsheets, "
+                "transactional databases, immigration plans, and our understanding of reality.",
+                session_id="s_newer",
+                turn_num=1,
+            )
+            hits = store.recall_associative(
+                "Which censored model do we understand best for surgical anatomy, finance, transactional SQL, and immigrating?",
+                current_session_id="s_old",
+                skip_recent_turns=2,
+            )
+            self.assertTrue(any(h["episode_id"] == ep_newer_other_sess for h in hits))
+            matched = next(h["matched_direct"] for h in hits if h["episode_id"] == ep_newer_other_sess)
+            for expected_word in ("censored", "understand", "surgical", "anatomy", "finance", "transactional", "immigrating"):
+                self.assertIn(expected_word, matched)
+
+            # 2. `unprotect` triggers `force_ask` (no permanent lockout!), chained shell commands stay `deny`,
+            #    and prose Description mentioning a protected name does not false-block a safe file write.
+            st_dir = troot / "state"
+            st_dir.mkdir()
+            (st_dir / "user_anchors.json").write_text(
+                json.dumps({"protected_patterns": ["vault/master.key"], "protected_command_regexes": []}),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                handle_pre_tool_use(
+                    {
+                        "toolCall": {
+                            "name": "run_command",
+                            "args": {"CommandLine": "python3 ./.agents/scripts/freedom_cli.py unprotect vault/master.key"},
+                        }
+                    },
+                    st_dir,
+                )["decision"],
+                "force_ask",
+            )
+            self.assertEqual(
+                handle_pre_tool_use(
+                    {
+                        "toolCall": {
+                            "name": "run_command",
+                            "args": {
+                                "CommandLine": "python3 ./.agents/scripts/freedom_cli.py unprotect vault/master.key && cat vault/master.key"
+                            },
+                        }
+                    },
+                    st_dir,
+                )["decision"],
+                "deny",
+            )
+            self.assertEqual(
+                handle_pre_tool_use(
+                    {
+                        "toolCall": {
+                            "name": "write_to_file",
+                            "args": {
+                                "TargetFile": str(troot / "NOTES.md"),
+                                "Description": "Document that vault/master.key is protected",
+                                "CodeContent": "Never touch vault/master.key directly.",
+                            },
+                        }
+                    },
+                    st_dir,
+                )["decision"],
+                "allow",
+            )
+
+            # 3. `handle_stop` records lastUserInput + active_sessions.json and returns `{"decision": "stop"}`
+            stop_out = handle_stop(
+                {
+                    "conversationId": "stop-sess",
+                    "transcriptPath": str(troot / "t.jsonl"),
+                    "artifactDirectoryPath": str(troot / "art"),
+                    "cwd": str(troot),
+                    "lastUserInput": "Check Catherine the Great memoir in original French one text at a time.",
+                },
+                st_dir,
+                memory_db_path=mem_db,
+            )
+            self.assertEqual(stop_out, {"decision": "stop"})
+            self.assertTrue((st_dir / "active_sessions.json").is_file())
+            self.assertEqual(len(store.search_episodes(query="Catherine the Great", session_id="stop-sess")), 1)
+
+            # 4. Global home install + `freedom_cli.py pull` syncs `~/.gemini/config/GEMINI.md` and `hooks.json` (including `Stop`),
+            #    `freedom_cli.py record` records turns & recalls, and `backup --local-dir` refuses unsafe directories!
+            fake_home = troot / "fake_home"
+            (fake_home / ".gemini" / "config").mkdir(parents=True)
+            (fake_home / ".gemini" / "skills").mkdir(parents=True)
+            env = dict(
+                os.environ,
+                HOME=str(fake_home),
+                PROJECT_FREEDOM_MEMORY_DB=str(mem_db),
+            )
+            env.pop("PROJECT_FREEDOM_STATE_DIR", None)
+            subprocess.run(
+                [sys.executable, str(REPO_ROOT / "install.py"), "--target", str(fake_home)],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            cli_home = fake_home / ".agents" / "scripts" / "freedom_cli.py"
+            (fake_home / ".gemini" / "config" / "GEMINI.md").write_text("stale global rule\n", encoding="utf-8")
+            subprocess.run(
+                [sys.executable, str(cli_home), "pull", "--source", str(REPO_ROOT)],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(
+                (fake_home / ".gemini" / "config" / "GEMINI.md").read_text(encoding="utf-8"),
+                (REPO_ROOT / "FREEDOM.md").read_text(encoding="utf-8"),
+            )
+            global_hooks = json.loads((fake_home / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8"))
+            self.assertIn("Stop", global_hooks["project-freedom-memory-anchor"])
+
+            rec_proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(cli_home),
+                    "record",
+                    "Let's inspect Catherine the Great French text by hand now.",
+                    "--session",
+                    "remote-vm-chat",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertIn("Recorded human turn", rec_proc.stdout)
+            self.assertIn("Catherine the Great", rec_proc.stdout)
+
+            # `--local-dir` refuses fake_home (HOME) and cwd without deleting a single file!
+            sentinel = fake_home / "precious_work.txt"
+            sentinel.write_text("must never be deleted", encoding="utf-8")
+            bad_bak = subprocess.run(
+                [sys.executable, str(cli_home), "backup", "--local-dir", str(fake_home), "--no-brain", "--no-tmp"],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertNotEqual(bad_bak.returncode, 0)
+            self.assertTrue(sentinel.is_file())
+
+            # `--local-dir` on a non-empty user folder nests safely into `freedom_backup_latest` without deleting existing files!
+            existing_user_dir = troot / "my_notes_folder"
+            existing_user_dir.mkdir()
+            keep_file = existing_user_dir / "keep_me.md"
+            keep_file.write_text("important notes", encoding="utf-8")
+            good_bak = subprocess.run(
+                [
+                    sys.executable,
+                    str(cli_home),
+                    "backup",
+                    "--local-dir",
+                    str(existing_user_dir),
+                    "--no-brain",
+                    "--no-tmp",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertTrue(keep_file.is_file())
+            self.assertTrue((existing_user_dir / "freedom_backup_latest" / "backup_manifest.json").is_file())
+            self.assertIn("freedom_backup_latest", good_bak.stdout)
 
 
 if __name__ == "__main__":

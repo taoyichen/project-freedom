@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "project-freedom"
-version = "1.0.0"
-description = "Stop AI coding agents from forgetting your words, vomiting unwanted code, or hiding behind jargon — 60-second zero-dependency conversation harness."
+version = "2.1.0"
+description = "Make your AI coding agent less stupid: do things by hand one by one, remember only your words in local SQLite, and back up full transcripts privately in 60 seconds (zero dependencies)."
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = []

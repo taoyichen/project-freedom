@@ -56,20 +56,28 @@ STOPWORDS: frozenset[str] = frozenset(
         "not", "notice", "noticed", "now", "of", "off", "okay", "old", "on", "once", "one",
         "only", "or", "other", "our", "ours", "out", "over", "own", "part", "parts", "people",
         "pick", "picking", "plan", "planning", "point", "points", "pretty", "proceed",
-        "problem", "problems", "project", "projects", "put", "question", "questions", "quite",
+        "put", "question", "questions", "quite",
         "read", "really", "right", "run", "running", "said", "same", "say", "saying", "see",
         "seem", "seems", "sense", "set", "setting", "shit", "should", "side", "since", "so",
-        "solve", "solved", "solution", "solutions", "some", "something", "sometimes", "spin",
-        "stage", "start", "started", "starting", "still", "stuff", "such", "sure", "system",
-        "systems", "take", "talk", "talked", "talking", "tell", "term", "terms", "than", "that",
+        "some", "something", "sometimes", "spin",
+        "start", "started", "starting", "still", "stuff", "such", "sure",
+        "take", "talk", "talked", "talking", "tell", "term", "terms", "than", "that",
         "the", "their", "them", "then", "there", "these", "they", "thing", "things", "think",
         "thinking", "this", "those", "though", "through", "time", "to", "today", "told",
-        "tonight", "too", "try", "trying", "turn", "two", "under", "understand", "unlock",
+        "tonight", "too", "try", "trying", "turn", "two", "under", "unlock",
         "until", "up", "us", "use", "used", "using", "very", "wait", "want", "wanted", "wants",
         "was", "way", "ways", "we", "well", "were", "what", "whatever", "when", "where",
         "whether", "which", "while", "who", "why", "will", "with", "without", "work",
-        "working", "works", "would", "write", "writing", "written", "yeah", "yes", "yet",
+        "working", "works", "would", "yeah", "yes", "yet",
         "you", "your", "yours",
+    }
+)
+
+_NO_MENT_STRIP: frozenset[str] = frozenset(
+    {
+        "argument", "complement", "department", "document", "element",
+        "environment", "experiment", "government", "implement", "instrument",
+        "parliament", "segment", "statement", "supplement",
     }
 )
 
@@ -162,26 +170,54 @@ def resolve_memory_db_path(state_dir: Path | str) -> Path:
 
 
 def stem_token(tok: str) -> str:
-    """Lightweight inflection & version-suffix normalizer aligned with SQLite FTS5 `porter unicode61`."""
+    """Lightweight inflection, derivation & version-suffix normalizer aligned with SQLite FTS5."""
     w = tok.lower().strip("_")
     # Unify attached version digits (`gemma4` <-> `gemma`, `mainframe2` <-> `mainframe`)
     w = re.sub(r"^([a-z]{4,})\d+$", r"\1", w)
+    if w.endswith("ies") and len(w) >= 5:
+        w = w[:-3] + "y"
+    elif w.endswith("es") and len(w) >= 5 and (
+        w[-4:-2] in ("ch", "sh", "ss", "zz") or w.endswith("xes")
+    ):
+        w = w[:-2]
+    elif w.endswith("s") and len(w) >= 5 and not w.endswith(("ss", "us", "is")):
+        w = w[:-1]
+
+    if w in ("surgery", "surgical", "surgeon"):
+        return "surg"
     if w.endswith("adian") and len(w) >= 7:
         return w[:-5] + "ada"
-    if w.endswith("ies") and len(w) >= 5:
-        return w[:-3] + "y"
+    if w.endswith("mentation") and len(w) >= 11:
+        return w[:-5]
+    if w.endswith("tional") and len(w) >= 8:
+        w = w[:-2]
+    if w.endswith("ship") and len(w) >= 7:
+        return w[:-4]
+    if w.endswith("ical") and len(w) >= 7:
+        return w[:-4]
+    if w.endswith("ial") and len(w) >= 7:
+        return w[:-3]
+    if w.endswith(("tion", "sion")) and len(w) >= 7:
+        return w[:-3]
+    if w.endswith("ment") and len(w) >= 8 and w not in _NO_MENT_STRIP:
+        w = w[:-4]
+    if w.endswith("ness") and len(w) >= 7:
+        return w[:-4]
     if w.endswith("ing") and len(w) >= 6:
         base = w[:-3]
         if len(base) >= 4 and base[-1] == base[-2]:
             base = base[:-1]
         return base
     if w.endswith("ed") and len(w) >= 5:
-        return w[:-2]
-    if w.endswith("es") and len(w) >= 5 and w[-4:-2] in ("ch", "sh", "ss", "zz") or (
-        w.endswith("xes") and len(w) >= 5
+        base = w[:-2]
+        if len(base) >= 4 and base[-1] == base[-2]:
+            base = base[:-1]
+        return base
+    if w.endswith("y") and len(w) >= 6 and w[-2] not in "aeiou":
+        return w[:-1]
+    if (w.endswith("e") and len(w) >= 6 and not w.endswith(("ee", "le", "se", "te"))) or (
+        w.endswith(("ate", "nce", "ure", "age", "ire", "uce", "ute")) and len(w) >= 6
     ):
-        return w[:-2]
-    if w.endswith("s") and len(w) >= 5 and not w.endswith(("ss", "us", "is")):
         return w[:-1]
     return w
 
@@ -576,31 +612,42 @@ class AssociativeMemoryStore:
         with self._connect() as con:
             total_docs = max(1, self.episode_count())
 
-            # Determine active working-memory cutoff in current session so we don't echo immediate last turns
-            min_excluded_id = 10**18
+            # Exclude ONLY the immediate last turns of current_session_id (never hide newer episodes from other sessions!)
+            excluded_ids: tuple[int, ...] = ()
             if current_session_id and skip_recent_turns > 0:
                 recent_rows = con.execute(
                     "SELECT id FROM episodes WHERE session_id = ? ORDER BY id DESC LIMIT ?",
                     (current_session_id, skip_recent_turns),
                 ).fetchall()
                 if recent_rows:
-                    min_excluded_id = min(int(r["id"]) for r in recent_rows)
+                    excluded_ids = tuple(int(r["id"]) for r in recent_rows)
+
+            excl_ep_sql = (
+                f"id NOT IN ({','.join('?' for _ in excluded_ids)}) AND "
+                if excluded_ids
+                else ""
+            )
+            excl_join_sql = (
+                f"AND e.id NOT IN ({','.join('?' for _ in excluded_ids)})"
+                if excluded_ids
+                else ""
+            )
 
             scored_by_id: dict[int, dict[str, Any]] = {}
 
             # Gate 1: Roadmap / Parked-Stack Recall on "What's next?" / "Where were we?" navigation prompts
             if is_nav_query:
                 roadmap_rows = con.execute(
-                    """
+                    f"""
                     SELECT id, ts_epoch, ts_utc, session_id, workspace, turn_num, kind, text,
                            has_intention, is_pivot, is_roadmap, salience
                     FROM episodes
-                    WHERE id < ? AND (is_roadmap = 1 OR has_intention = 1 OR is_pivot = 1)
+                    WHERE {excl_ep_sql}(is_roadmap = 1 OR has_intention = 1 OR is_pivot = 1)
                       AND salience >= 0.45
                     ORDER BY is_roadmap DESC, ts_epoch DESC
                     LIMIT 6
                     """,
-                    (min_excluded_id,),
+                    excluded_ids,
                 ).fetchall()
                 for idx_rm, r in enumerate(roadmap_rows[:3]):
                     ep_id = int(r["id"])
@@ -673,8 +720,15 @@ class AssociativeMemoryStore:
                 for t in all_search_terms:
                     clean_t = re.sub(r"[^a-z0-9_]", "", t)
                     base_alpha = re.sub(r"^([a-z]{4,})\d+$", r"\1", clean_t)
+                    st = stem_token(clean_t)
                     if len(clean_t) >= 3:
-                        safe_fts_terms.append(f'"{clean_t}"')
+                        q_exact = f'"{clean_t}"'
+                        if q_exact not in safe_fts_terms:
+                            safe_fts_terms.append(q_exact)
+                    if st.isalpha() and (len(st) >= 5 or st == "surg"):
+                        q_stem = f'"{st}"*'
+                        if q_stem not in safe_fts_terms:
+                            safe_fts_terms.append(q_stem)
                     if len(base_alpha) >= 5 and base_alpha.isalpha():
                         q_pref = f'"{base_alpha}"*'
                         if q_pref not in safe_fts_terms:
@@ -687,7 +741,7 @@ class AssociativeMemoryStore:
                 if safe_fts_terms:
                     fts_expr = " OR ".join(safe_fts_terms)
                     cand_rows = con.execute(
-                        """
+                        f"""
                         SELECT e.id, e.ts_epoch, e.ts_utc, e.session_id, e.workspace,
                                e.turn_num, e.kind, e.text, e.has_intention,
                                e.is_pivot, e.is_roadmap, e.salience,
@@ -695,12 +749,12 @@ class AssociativeMemoryStore:
                         FROM episodes_fts
                         JOIN episodes e ON e.id = episodes_fts.rowid
                         WHERE episodes_fts MATCH ?
-                          AND e.id < ?
+                          {excl_join_sql}
                           AND e.salience >= 0.30
                         ORDER BY raw_bm25 ASC
                         LIMIT 32
                         """,
-                        (fts_expr, min_excluded_id),
+                        (fts_expr, *excluded_ids),
                     ).fetchall()
 
                     effective_docs = max(total_docs, 18)
@@ -712,12 +766,15 @@ class AssociativeMemoryStore:
                         if len(clean_t) < 3:
                             continue
                         base_alpha = re.sub(r"^([a-z]{4,})\d+$", r"\1", clean_t)
-                        if len(base_alpha) >= 5 and base_alpha.isalpha():
-                            df_expr = f'"{clean_t}" OR "{base_alpha}"*'
+                        st = stem_token(clean_t)
+                        df_parts = [f'"{clean_t}"']
+                        if st.isalpha() and (len(st) >= 5 or st == "surg"):
+                            df_parts.append(f'"{st}"*')
+                        elif len(base_alpha) >= 5 and base_alpha.isalpha():
+                            df_parts.append(f'"{base_alpha}"*')
                         elif base_alpha != clean_t:
-                            df_expr = f'"{clean_t}" OR "{base_alpha}"'
-                        else:
-                            df_expr = f'"{clean_t}"'
+                            df_parts.append(f'"{base_alpha}"')
+                        df_expr = " OR ".join(dict.fromkeys(df_parts))
                         df_row = con.execute(
                             "SELECT COUNT(*) AS c FROM episodes_fts WHERE episodes_fts MATCH ?",
                             (df_expr,),
@@ -1013,27 +1070,28 @@ class AssociativeMemoryStore:
         query: str = "",
         last: int = 10,
         turn: int = 0,
+        session_id: str = "",
     ) -> list[dict[str, Any]]:
         """Search verbatim human episodes in SQLite chronologically (for `recall --query` / `--last`)."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if turn > 0:
+            clauses.append("turn_num = ?")
+            params.append(turn)
+        if session_id.strip():
+            clauses.append("session_id = ?")
+            params.append(session_id.strip())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as con:
-            if turn > 0:
-                rows = con.execute(
-                    """
-                    SELECT id, ts_epoch, ts_utc, session_id, workspace, turn_num, kind, text
-                    FROM episodes
-                    WHERE turn_num = ?
-                    ORDER BY ts_epoch ASC, id ASC
-                    """,
-                    (turn,),
-                ).fetchall()
-            else:
-                rows = con.execute(
-                    """
-                    SELECT id, ts_epoch, ts_utc, session_id, workspace, turn_num, kind, text
-                    FROM episodes
-                    ORDER BY ts_epoch ASC, id ASC
-                    """
-                ).fetchall()
+            rows = con.execute(
+                f"""
+                SELECT id, ts_epoch, ts_utc, session_id, workspace, turn_num, kind, text
+                FROM episodes
+                {where_sql}
+                ORDER BY ts_epoch ASC, id ASC
+                """,
+                tuple(params),
+            ).fetchall()
 
         rx = re.compile(query, re.IGNORECASE) if query else None
         results: list[dict[str, Any]] = []

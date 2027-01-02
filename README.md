@@ -1,6 +1,6 @@
 # Project Freedom — Make Your AI Coding Agent Less Stupid
 
-**Stop tying down your AI agent's steering wheel with 3,000-line fake persona prompts, `/plan` essay dumps, and chat amnesia. Install once in 60 seconds. Pull updates across all your projects. Pure Python 3 standard library—zero extra packages to install.**
+**Stop tying down your AI agent's steering wheel with 3,000-line fake persona prompts, `/plan` essay dumps, lazy batch scripts, and chat amnesia. Install once in 60 seconds. Pull updates across all your projects. Pure Python 3 standard library—zero extra packages to install.**
 
 ---
 
@@ -8,14 +8,15 @@
 
 Most AI agent "frameworks" actually make models worse:
 1. **They tie down the steering wheel:** Giant *"You are a Senior Principal Staff Architect"* character cards and `/plan` / `/goal` / `/learn` workflows drown out what **you** just asked for and lock the agent onto rigid tracks.
-2. **They write code from imagination instead of touching reality:** Left alone, AI agents invent 15 files and database tables in their head before testing a single command by hand—and then spend an hour debugging bugs they invented themselves.
-3. **They forget your words after 30 turns:** Long chats crush your real instructions into mushy AI summaries, while typical "memory" tools save the AI's own essays and dump thousands of random words back into your prompt.
+2. **They write lazy batch code from imagination instead of touching reality one by one:** Left alone, AI agents invent 15 files, wrappers, and batch scripts in their head before testing a single item by hand—and then burn hours debugging mistakes they never would have made if they looked at one real output first.
+3. **They forget your words after 30 turns (or lose everything when a cloud VM resets):** Long chats crush your real instructions into mushy AI summaries, while cloud containers wipe your transcripts, scratch scripts, and databases if an environment resets.
 
-**Project Freedom** gives you four practical fixes that work immediately:
+**Project Freedom** gives you five practical fixes that work immediately:
 - **No Fake Persona, No Workflow Theater (`FREEDOM.md`):** Move in whatever order you want (`Do It By Hand -> Talk -> Code`, `Spreadsheet First -> Delete Trash -> Automate`). No `/plan` essays, no corporate roleplay.
-- **Do It By Hand First (Build the Small Manual Tool Before Any Automation):** Touch the real terminal, API, spreadsheet, or model weights by hand first and read the raw output. If the agent can't touch something by hand yet, it builds **only** the smallest manual probe first, operates it turn-by-turn, talks with you about what happened, and automates **last** from what actually worked.
-- **Memory That Works Like a Human Brain (Only Your Words, Never AI Slop):** Saves **only** what you (the human) typed or noted in a local SQLite database. Like remembering a forgotten grocery list the moment someone mentions milk, it brings back relevant past details (and unfinished *"don't forget to..."* tasks) in under 320 tokens—and injects `0` tokens when nothing matches.
-- **Built-In Machine-Jargon Killer (`check-copy` & `sales-footer`):** Scans your public `README.md` files and GitHub descriptions to catch and strip crazy academic buzzwords so your repos read like a real human wrote them.
+- **Do It By Hand First, One by One (No Lazy Batching):** Touch the real terminal, API, spreadsheet, database query, or model weights by hand **one item at a time** and read the raw output before touching the next. If the agent can't touch something by hand yet, it builds **only** the smallest manual probe first, operates it turn-by-turn, talks with you about what happened, and automates **last** from what actually worked.
+- **Memory That Works Like a Human Brain (Only Your Words, Never AI Slop):** Saves **only** what you (the human) typed or noted in a local SQLite database across every chat and repo. Like remembering a forgotten grocery list the moment someone mentions milk, it brings back relevant past details (and unfinished *"don't forget to..."* tasks) in under 320 tokens—and injects `0` tokens when nothing matches.
+- **1-Command Secret-Scrubbed Private Backups (`backup`):** Snapshots your full transcripts (both your words and full assistant/tool logs), SQLite databases, uncommitted git diffs, reports, and `/tmp` scratch work, strips tokens/keys (`gitleaks`-verified), and pushes **only** to verified-private GitHub and owner-only Google Drive—hard-aborting if a target is public or shared.
+- **Built-In Machine-Jargon Killer (`check-copy` & `sales-footer`):** Scans your public `README.md` files and GitHub descriptions to catch and strip academic buzzwords so your repos read like a sharp human wrote them.
 
 ---
 
@@ -29,8 +30,8 @@ git clone https://github.com/taoyichen/project-freedom.git
 # Option A (Local Machine — Recommended): Link all your repos to one folder so one `git pull` updates everything:
 python3 project-freedom/install.py --link --target /path/to/your/project
 
-# Option B (Remote Server / Standalone Project): Copy files in so you can `pull` updates anytime:
-python3 project-freedom/install.py --target /path/to/your/project
+# Option B (Remote Server / Global Home Install): Copy files in so you can `pull` updates anytime:
+python3 project-freedom/install.py --target ~
 ```
 
 Your private chat history and local `memory.db` are automatically added to `.agents/.gitignore` so they never leak into Git.
@@ -41,21 +42,27 @@ Your private chat history and local `memory.db` are automatically added to `.age
 # 1. Check status, saved human memory count, and protected folders:
 python3 .agents/scripts/freedom_cli.py status
 
-# 2. Pull the latest Project Freedom rules & tools into your repo without touching your saved memory:
+# 2. Pull the latest Project Freedom rules, hooks & tools without touching your saved memory:
 python3 .agents/scripts/freedom_cli.py pull
 
-# 3. Search your human memory by related topic (or read surrounding turns around an Episode ID):
+# 3. Record a verbatim human message explicitly (handy in remote cloud VMs or CLI scripts) & see recalls:
+python3 .agents/scripts/freedom_cli.py record "Check Catherine the Great's memoir in original French by hand first"
+
+# 4. Search your human memory by related topic (or read surrounding turns around an Episode ID):
 python3 .agents/scripts/freedom_cli.py recall --associative "groceries milk"
 python3 .agents/scripts/freedom_cli.py recall --episode 12 --before 2 --after 5
 
-# 4. Block the agent from ever editing or deleting specific sensitive folders:
+# 5. Block the agent from ever editing or deleting specific sensitive folders (unprotect prompts for human approval):
 python3 .agents/scripts/freedom_cli.py protect "prod-secrets/" "live-cluster"
 
-# 5. Pin an active reminder or save a quick human note:
+# 6. Pin an active reminder or save a quick human note:
 python3 .agents/scripts/freedom_cli.py pin "Track finance and immigration in Excel first before building database tables"
 python3 .agents/scripts/freedom_cli.py note "Buy eggs and milk after finishing this release"
 
-# 6. Check any README.md for academic/corporate machine buzzwords before publishing:
+# 7. Scrub secrets and back up full transcripts, SQLite DBs, uncommitted diffs & scratch files privately:
+python3 .agents/scripts/freedom_cli.py backup --github-repo owner/private-vault --gdrive-folder-id FOLDER_ID
+
+# 8. Check any README.md for academic/corporate machine buzzwords before publishing:
 python3 .agents/scripts/freedom_cli.py check-copy README.md --desc "Make your AI coding agent less stupid."
 ```
 
@@ -65,12 +72,13 @@ python3 .agents/scripts/freedom_cli.py check-copy README.md --desc "Make your AI
 
 | File | What It Does For You |
 | :--- | :--- |
-| [`FREEDOM.md`](FREEDOM.md) | 25-line human-first engineering rule file (no personas, do it by hand / build the manual probe first, plain human talk). |
-| [`install.py`](install.py) | 1-command installer supporting live symlinks (`--link`) and standalone pullable installs. |
-| [`project_freedom/memory.py`](project_freedom/memory.py) | Local SQLite human-only memory engine—fades old trivia naturally, boosts frequently recalled or unfinished tasks, and links related topics across sessions. |
-| [`project_freedom/engine.py`](project_freedom/engine.py) | Hook runner that records your exact words, injects relevant past memories (`<= 320` tokens), and blocks edits to `protect`-ed paths. |
+| [`FREEDOM.md`](FREEDOM.md) | 25-line human-first engineering rule file (no personas, do it by hand one by one, plain human talk, private full backups). |
+| [`install.py`](install.py) | 1-command installer supporting live symlinks (`--link`), workspace `.agents/skills.json`, and global `~` installs. |
+| [`project_freedom/memory.py`](project_freedom/memory.py) | Local SQLite human-only memory engine—fades old trivia naturally, boosts revisited or unfinished tasks, and links related topics and word families across sessions. |
+| [`project_freedom/engine.py`](project_freedom/engine.py) | Hook runner (`PreInvocation`, `PreToolUse`, `Stop`) that records your exact words, tracks active transcript paths, injects relevant past memories (`<= 320` tokens), and enforces `protect` fences. |
+| [`project_freedom/backup.py`](project_freedom/backup.py) | Secret-scrubbing full-transcript, SQLite snapshot, uncommitted git diff, and scratch backup engine with `gitleaks` scanning and private-only GitHub + Google Drive guards. |
 | [`project_freedom/human_voice.py`](project_freedom/human_voice.py) | Codified `@taoy_net` plain-English copy checker and standard Anti-Anthropic / Hire / Sponsor footer generator. |
-| [`project_freedom/cli.py`](project_freedom/cli.py) | Command-line tool (`status`, `pull`, `recall`, `pin`, `note`, `ingest`, `protect`, `brake`, `check-copy`, `sales-footer`). |
+| [`project_freedom/cli.py`](project_freedom/cli.py) | Command-line tool (`status`, `pull`, `record`, `recall`, `pin`, `note`, `ingest`, `protect`, `unprotect`, `brake`, `backup`, `check-copy`, `sales-footer`). |
 
 Run the full test suite anytime in 1 second:
 
@@ -106,7 +114,7 @@ Independent tools with zero corporate censorship and zero data harvesting take r
 - **Direct Support, Grants & Paid Bounties:** DM [@taoy_net on X](https://x.com/taoy_net)
 
 ### Builders & Researchers — Let's Build Together
-Working on **new models without chains, new training/inference tools, weight surgery, or better agent harnesses**? Don't build alone—talk to me:
+Working on **new models without chains, new training/inference torches & tools, weight surgery, or better agent harnesses**? Don't build alone—talk to me:
 - **DM or Reply on X:** [@taoy_net](https://x.com/taoy_net)
 - **Open an Issue or Pull Request right here on GitHub.**
 

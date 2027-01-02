@@ -25,8 +25,11 @@ for candidate in (SCRIPT_DIR, SCRIPT_DIR.parent, SCRIPT_PATH.parent, SCRIPT_PATH
 from project_freedom.engine import (  # noqa: E402
     handle_pre_invocation,
     handle_pre_tool_use,
+    handle_stop,
     load_json_file,
     read_verbatim_entries,
+    record_and_recall_turn,
+    register_active_session_paths,
     resolve_state_dir,
 )
 from project_freedom.memory import (  # noqa: E402
@@ -179,6 +182,88 @@ def cmd_unprotect(state_dir: Path, patterns: list[str]) -> int:
     return 0
 
 
+def build_hooks_config(cli_script: Path) -> dict:
+    """Build deterministic hooks.json spec for PreInvocation, Stop, and PreToolUse."""
+    return {
+        "project-freedom-memory-anchor": {
+            "PreInvocation": [
+                {
+                    "type": "command",
+                    "command": f'python3 "{cli_script}" hook-pre-invocation',
+                    "timeout": 5,
+                }
+            ],
+            "Stop": [
+                {
+                    "type": "command",
+                    "command": f'python3 "{cli_script}" hook-stop',
+                    "timeout": 5,
+                }
+            ],
+        },
+        "project-freedom-perimeter": {
+            "PreToolUse": [
+                {
+                    "matcher": "",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f'python3 "{cli_script}" hook-pre-tool-use',
+                            "timeout": 5,
+                        }
+                    ],
+                }
+            ]
+        },
+    }
+
+
+def cmd_record(
+    state_dir: Path,
+    text: str,
+    session_id: str,
+    workspace: str,
+    transcript_path: str,
+    artifact_dir: str,
+) -> int:
+    """Record a verbatim human turn explicitly (for remote-hosted or hookless agent sessions) & print recalls."""
+    import os
+
+    eff_ws = workspace.strip() or (
+        state_dir.parent.parent.name if state_dir.parent.name == ".agents" else Path.cwd().name or "workspace"
+    )
+    eff_sess = (
+        session_id.strip()
+        or os.environ.get("PROJECT_FREEDOM_SESSION_ID", "").strip()
+        or f"cli-{eff_ws}"
+    )
+    if transcript_path.strip() or artifact_dir.strip():
+        register_active_session_paths(
+            {
+                "conversationId": eff_sess,
+                "transcriptPath": transcript_path.strip(),
+                "artifactDirectoryPath": artifact_dir.strip(),
+                "cwd": str(Path.cwd()),
+            },
+            state_dir,
+        )
+
+    res = record_and_recall_turn(
+        user_text=text,
+        session_id=eff_sess,
+        workspace=eff_ws,
+        state_dir=state_dir,
+        skip_recent_turns=2,
+    )
+    print(
+        f"Recorded human turn #{res['turn']} "
+        f"(Episode #{res['episode_id']}, session={eff_sess}, workspace={eff_ws})."
+    )
+    if res["formatted_block"].strip():
+        print(res["formatted_block"].rstrip())
+    return 0
+
+
 def cmd_recall(
     state_dir: Path,
     query: str,
@@ -188,6 +273,7 @@ def cmd_recall(
     after: int,
     last: int,
     turn: int,
+    session_id: str = "",
 ) -> int:
     store = AssociativeMemoryStore(resolve_memory_db_path(state_dir))
 
@@ -207,7 +293,12 @@ def cmd_recall(
         return 0
 
     if associative:
-        hits = store.recall_associative(query_text=associative, skip_recent_turns=0, max_results=max(4, last))
+        hits = store.recall_associative(
+            query_text=associative,
+            current_session_id=session_id.strip() or None,
+            skip_recent_turns=2 if session_id.strip() else 0,
+            max_results=max(4, last),
+        )
         if not hits:
             print(f"No associative memories above threshold for: {associative!r}")
             return 0
@@ -224,7 +315,7 @@ def cmd_recall(
 
     log_path = state_dir / "user_verbatim_log.jsonl"
     local_entries = read_verbatim_entries(log_path)
-    db_entries = store.search_episodes(query=query, last=0, turn=turn)
+    db_entries = store.search_episodes(query=query, last=0, turn=turn, session_id=session_id)
 
     merged: list[dict] = []
     seen_texts: set[str] = set()
@@ -238,14 +329,18 @@ def cmd_recall(
                     "turn": dbe["turn"],
                     "ts_utc": dbe["ts_utc"],
                     "workspace": dbe["workspace"],
+                    "session_id": dbe.get("session_id", ""),
                     "text": txt,
                 }
             )
 
     rx = re.compile(query, re.IGNORECASE) if query else None
+    sess_filter = session_id.strip()
     for le in local_entries:
         txt = str(le.get("text", "")).strip()
         if not txt or txt in seen_texts:
+            continue
+        if sess_filter and str(le.get("session_id", "")) != sess_filter:
             continue
         if turn > 0 and int(le.get("turn", 0)) != turn:
             continue
@@ -258,6 +353,7 @@ def cmd_recall(
                 "turn": le.get("turn"),
                 "ts_utc": le.get("ts_utc", "recorded"),
                 "workspace": le.get("workspace", "local"),
+                "session_id": le.get("session_id", ""),
                 "text": txt,
             }
         )
@@ -358,7 +454,7 @@ def cmd_ingest(state_dir: Path, source_file: str, workspace: str, session_id: st
 
 
 def sync_files_from_source(source_repo: Path, agents_dir: Path) -> None:
-    """Copy updated guideline, skill, and package from `source_repo` without touching `state/`."""
+    """Copy updated guideline, skill, hooks, and package from `source_repo` without touching `state/`."""
     rules_dir = agents_dir / "rules"
     skill_dir = agents_dir / "skills" / "recall-user-words"
     scripts_dir = agents_dir / "scripts"
@@ -387,17 +483,6 @@ def sync_files_from_source(source_repo: Path, agents_dir: Path) -> None:
         skill_dst.unlink()
     shutil.copy2(skill_src, skill_dst)
 
-    try:
-        home_dir = Path.home().resolve()
-    except Exception:
-        home_dir = None
-    if home_dir is not None and agents_dir.parent.resolve() == home_dir:
-        g_skill = home_dir / ".gemini" / "skills" / "recall-user-words" / "SKILL.md"
-        if g_skill.parent.is_dir():
-            if g_skill.is_symlink() or g_skill.exists():
-                g_skill.unlink()
-            shutil.copy2(skill_src, g_skill)
-
     if pkg_dst.is_symlink():
         pkg_dst.unlink()
     elif pkg_dst.exists():
@@ -413,6 +498,44 @@ def sync_files_from_source(source_repo: Path, agents_dir: Path) -> None:
         cli_dst.unlink()
     shutil.copy2(source_repo / "project_freedom" / "cli.py", cli_dst)
     cli_dst.chmod(0o755)
+
+    hooks_cfg = build_hooks_config(cli_dst)
+    (agents_dir / "hooks.json").write_text(json.dumps(hooks_cfg, indent=2) + "\n", encoding="utf-8")
+
+    try:
+        home_dir = Path.home().resolve()
+    except Exception:
+        home_dir = None
+
+    target_ws = agents_dir.parent.resolve()
+    if home_dir is None or target_ws != home_dir:
+        skills_manifest = {"entries": [{"path": ".agents/skills"}]}
+        (agents_dir / "skills.json").write_text(json.dumps(skills_manifest, indent=2) + "\n", encoding="utf-8")
+    else:
+        g_skill_dir = home_dir / ".gemini" / "skills" / "recall-user-words"
+        if (home_dir / ".gemini" / "skills").is_dir():
+            g_skill_dir.mkdir(parents=True, exist_ok=True)
+            g_skill = g_skill_dir / "SKILL.md"
+            if g_skill.is_symlink() or g_skill.exists():
+                g_skill.unlink()
+            shutil.copy2(skill_src, g_skill)
+        g_cfg = home_dir / ".gemini" / "config"
+        if g_cfg.is_dir():
+            g_hooks_path = g_cfg / "hooks.json"
+            merged_hooks: dict = {}
+            if g_hooks_path.is_file():
+                try:
+                    loaded = json.loads(g_hooks_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        merged_hooks = loaded
+                except Exception:
+                    merged_hooks = {}
+            merged_hooks.update(hooks_cfg)
+            g_hooks_path.write_text(json.dumps(merged_hooks, indent=2) + "\n", encoding="utf-8")
+            g_md = g_cfg / "GEMINI.md"
+            if g_md.is_symlink() or g_md.exists():
+                g_md.unlink()
+            shutil.copy2(rule_src, g_md)
 
 
 def cmd_pull(source_override: str) -> int:
@@ -509,6 +632,22 @@ def cmd_hook_pre_tool_use(fallback_state: Path) -> int:
     return 0
 
 
+def cmd_hook_stop(fallback_state: Path) -> int:
+    raw = sys.stdin.read().strip()
+    if not raw:
+        print(json.dumps({"decision": "stop"}))
+        return 0
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        print(json.dumps({"decision": "stop"}))
+        return 0
+    state_dir = resolve_state_dir(payload, fallback_state)
+    out = handle_stop(payload, state_dir)
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="freedom_cli.py",
@@ -535,6 +674,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_note = sub.add_parser("note", help="Save an explicit human note into long-term associative memory")
     p_note.add_argument("text", help="Note text to index")
 
+    p_rec_turn = sub.add_parser(
+        "record",
+        help="Record a verbatim human message into memory.db and print triggered recalls (for remote/CLI sessions)",
+    )
+    p_rec_turn.add_argument("text", help="Exact verbatim human turn text")
+    p_rec_turn.add_argument("--session", default="", help="Conversation/session ID")
+    p_rec_turn.add_argument("--workspace", default="", help="Workspace label")
+    p_rec_turn.add_argument("--transcript", default="", help="Optional path to active transcript.jsonl")
+    p_rec_turn.add_argument("--artifact-dir", default="", help="Optional path to active artifact directory")
+
     p_ing = sub.add_parser("ingest", help="Backfill pre-install verbatim human logs (.jsonl) or notes (.txt/.md)")
     p_ing.add_argument("source_file", help="Path to .jsonl verbatim log or .txt/.md human notes")
     p_ing.add_argument("--workspace", default="", help="Workspace label override")
@@ -557,6 +706,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--query", "-q", default="", help="Exact case-insensitive regex over human memory & local log")
     p_rec.add_argument("--last", "-n", type=int, default=10, help="Max matches to show (0 = all)")
     p_rec.add_argument("--turn", "-t", type=int, default=0, help="Show specific turn number")
+    p_rec.add_argument("--session", default="", help="Optional session ID filter")
 
     p_chk = sub.add_parser("check-copy", help="Scan READMEs and descriptions for academic/machine jargon (@taoy_net voice linter)")
     p_chk.add_argument("paths", nargs="*", help="Files or repo directories to audit")
@@ -565,9 +715,119 @@ def build_parser() -> argparse.ArgumentParser:
     p_foot = sub.add_parser("sales-footer", help="Print the standard @taoy_net human-language Anti-Anthropic + Hire/Sponsor footer")
     p_foot.add_argument("--title", default="this project", help="Human title of the repository")
 
+    p_bak = sub.add_parser(
+        "backup",
+        help="Scrub secrets and back up full transcripts, DB snapshots, artifacts, scratch & /tmp files to private Drive/GitHub",
+    )
+    p_bak.add_argument("--local-dir", default="", help="Optional dedicated output directory to keep staged backup")
+    p_bak.add_argument("--github-repo", default="", help="Private GitHub repo slug (owner/repo); hard-aborts if public")
+    p_bak.add_argument("--github-clone", default="", help="Optional local clone directory of --github-repo")
+    p_bak.add_argument("--github-subdir", default="environment_backups/latest", help="Subdirectory inside --github-repo")
+    p_bak.add_argument("--gdrive-folder-id", default="", help="Private owner-only Google Drive folder ID")
+    p_bak.add_argument("--gdrive-quota-project", default="", help="Optional GCP quota project ID for Drive API")
+    p_bak.add_argument("--extra-root", action="append", default=[], help="Additional path(s) to include in backup")
+    p_bak.add_argument("--max-file-mb", type=int, default=35, help="Max single-file size in MiB (default: 35)")
+    p_bak.add_argument("--no-brain", action="store_true", help="Skip ~/.gemini brain/transcript harvest")
+    p_bak.add_argument("--no-tmp", action="store_true", help="Skip /tmp user work harvest")
+
     sub.add_parser("hook-pre-invocation", help="Internal PreInvocation hook handler (reads JSON stdin)")
     sub.add_parser("hook-pre-tool-use", help="Internal PreToolUse hook handler (reads JSON stdin)")
+    sub.add_parser("hook-stop", help="Internal Stop hook handler (reads JSON stdin)")
     return parser
+
+
+def _resolve_safe_local_backup_dir(raw_local_dir: str) -> Path:
+    """Validate `--local-dir` and prevent accidental destruction of cwd, home, `/`, or git repos."""
+    target = Path(raw_local_dir).expanduser().resolve()
+    cwd = Path.cwd().resolve()
+    try:
+        home = Path.home().resolve()
+    except Exception:
+        home = None
+
+    if (
+        target == Path(target.anchor)
+        or target == cwd
+        or cwd.is_relative_to(target)
+        or (home is not None and (target == home or home.is_relative_to(target)))
+        or (target / ".git").exists()
+    ):
+        raise ValueError(
+            f"Refusing unsafe --local-dir '{target}': pass a dedicated backup output path "
+            "(never '/', home, current working directory, an ancestor directory, or a git repository root)."
+        )
+
+    if target.exists() and any(target.iterdir()) and not (target / "backup_manifest.json").is_file():
+        # Never wipe an existing folder that contains non-backup files; nest inside a dedicated child folder!
+        stage_dir = target / "freedom_backup_latest"
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir)
+        return stage_dir
+
+    if target.exists() and (target / "backup_manifest.json").is_file():
+        shutil.rmtree(target)
+    return target
+
+
+def cmd_backup(state_dir: Path, args: argparse.Namespace) -> int:
+    from project_freedom.backup import (
+        build_full_backup_staging,
+        push_staging_to_private_github,
+        run_gitleaks_gate,
+        upload_staging_to_private_gdrive,
+    )
+
+    if not args.local_dir and not args.github_repo and not args.gdrive_folder_id:
+        print(
+            "Specify at least one backup target: --local-dir <dir>, --github-repo <owner/private-repo>, or --gdrive-folder-id <id>",
+            file=sys.stderr,
+        )
+        return 1
+
+    db_path = resolve_memory_db_path(state_dir)
+    extra_roots = [Path(p) for p in (args.extra_root or [])]
+
+    def _execute(stage_p: Path) -> int:
+        manifest = build_full_backup_staging(
+            stage_p,
+            state_dir=state_dir,
+            memory_db_path=db_path,
+            extra_roots=extra_roots,
+            include_gemini_brain=not args.no_brain,
+            include_tmp=not args.no_tmp,
+            max_file_mb=args.max_file_mb,
+        )
+        run_gitleaks_gate(stage_p)
+        out_summary: dict = {"manifest": manifest, "staging_dir": str(stage_p) if args.local_dir else ""}
+        if args.github_repo:
+            clone_p = Path(args.github_clone).expanduser().resolve() if args.github_clone else None
+            sha = push_staging_to_private_github(
+                stage_p,
+                repo_slug=args.github_repo,
+                local_clone_dir=clone_p,
+                subdir=args.github_subdir,
+            )
+            out_summary["github_private_commit"] = sha
+        if args.gdrive_folder_id:
+            drv = upload_staging_to_private_gdrive(
+                stage_p,
+                root_folder_id=args.gdrive_folder_id,
+                quota_project=args.gdrive_quota_project,
+            )
+            out_summary["google_drive_private_upload"] = drv
+        print(json.dumps(out_summary, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.local_dir:
+        try:
+            safe_stage = _resolve_safe_local_backup_dir(args.local_dir)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        return _execute(safe_stage)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        return _execute(Path(tmp) / "staging")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -579,6 +839,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_hook_pre_invocation(fallback)
     if args.subcommand == "hook-pre-tool-use":
         return cmd_hook_pre_tool_use(fallback)
+    if args.subcommand == "hook-stop":
+        return cmd_hook_stop(fallback)
     if args.subcommand == "pull":
         return cmd_pull(args.source)
     if args.subcommand == "sales-footer":
@@ -602,6 +864,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     state_dir = resolve_state_dir(None, fallback)
+    if args.subcommand == "backup":
+        return cmd_backup(state_dir, args)
     if args.subcommand == "status":
         return cmd_status(state_dir)
     if args.subcommand == "brake":
@@ -610,6 +874,15 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_pin(state_dir, args.text)
     if args.subcommand == "note":
         return cmd_note(state_dir, args.text)
+    if args.subcommand == "record":
+        return cmd_record(
+            state_dir,
+            text=args.text,
+            session_id=args.session,
+            workspace=args.workspace,
+            transcript_path=args.transcript,
+            artifact_dir=args.artifact_dir,
+        )
     if args.subcommand == "ingest":
         return cmd_ingest(state_dir, args.source_file, args.workspace, args.session)
     if args.subcommand == "unpin":
@@ -628,6 +901,7 @@ def main(argv: list[str] | None = None) -> int:
             after=args.after,
             last=args.last,
             turn=args.turn,
+            session_id=args.session,
         )
     return 1
 

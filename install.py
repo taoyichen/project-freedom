@@ -89,7 +89,14 @@ def install_to_target(
                     "command": f'python3 "{cli_script}" hook-pre-invocation',
                     "timeout": 5,
                 }
-            ]
+            ],
+            "Stop": [
+                {
+                    "type": "command",
+                    "command": f'python3 "{cli_script}" hook-stop',
+                    "timeout": 5,
+                }
+            ],
         },
         "project-freedom-perimeter": {
             "PreToolUse": [
@@ -114,7 +121,10 @@ def install_to_target(
         home_dir = Path.home().resolve()
     except Exception:
         home_dir = None
-    if home_dir is not None and target_workspace == home_dir:
+    if home_dir is None or target_workspace != home_dir:
+        skills_manifest = {"entries": [{"path": ".agents/skills"}]}
+        (agents_dir / "skills.json").write_text(json.dumps(skills_manifest, indent=2) + "\n", encoding="utf-8")
+    else:
         gemini_dir = home_dir / ".gemini"
         if (gemini_dir / "skills").is_dir():
             g_skill_dir = gemini_dir / "skills" / "recall-user-words"

@@ -156,6 +156,110 @@ def format_associative_block(recalls: list[dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+PROSE_ONLY_ARG_KEYS: frozenset[str] = frozenset(
+    {
+        "CodeContent",
+        "Description",
+        "Instruction",
+        "Message",
+        "Prompt",
+        "ReplacementContent",
+        "Summary",
+        "TargetContent",
+        "brief",
+        "question",
+        "toolAction",
+        "toolSummary",
+    }
+)
+
+
+def register_active_session_paths(payload: dict[str, Any], state_dir: Path) -> None:
+    """Persist transcript, artifact, and workspace paths for active sessions so `backup` finds all logs."""
+    if not payload:
+        return
+    session_id, workspace = infer_session_and_workspace(payload, state_dir)
+    transcript_path = str(payload.get("transcriptPath") or "").strip()
+    artifact_dir = str(payload.get("artifactDirectoryPath") or "").strip()
+    cwd = str(payload.get("cwd") or "").strip()
+    ws_paths = payload.get("workspacePaths")
+    clean_ws_paths = [str(p).strip() for p in ws_paths if str(p).strip()] if isinstance(ws_paths, list) else []
+
+    if not (transcript_path or artifact_dir or cwd or clean_ws_paths):
+        return
+
+    reg_path = state_dir / "active_sessions.json"
+    reg = load_json_file(reg_path, {"sessions": {}})
+    sessions = reg.get("sessions")
+    if not isinstance(sessions, dict):
+        sessions = {}
+
+    prev = sessions.get(session_id) if isinstance(sessions.get(session_id), dict) else {}
+    entry = {
+        "session_id": session_id,
+        "workspace": workspace,
+        "transcript_path": transcript_path or prev.get("transcript_path", ""),
+        "artifact_dir": artifact_dir or prev.get("artifact_dir", ""),
+        "cwd": cwd or prev.get("cwd", ""),
+        "workspace_paths": clean_ws_paths or prev.get("workspace_paths", []),
+        "updated_utc": datetime.now(timezone.utc).isoformat(),
+    }
+    sessions[session_id] = entry
+
+    # Keep at most 50 recent sessions so the registry stays tiny
+    if len(sessions) > 50:
+        ordered_keys = sorted(
+            sessions.keys(),
+            key=lambda k: str(sessions[k].get("updated_utc", "")),
+        )
+        for old_k in ordered_keys[:-50]:
+            sessions.pop(old_k, None)
+
+    reg["sessions"] = sessions
+    state_dir.mkdir(parents=True, exist_ok=True)
+    reg_path.write_text(json.dumps(reg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def _record_human_turn_idempotent(
+    user_text: str,
+    session_id: str,
+    workspace: str,
+    state_dir: Path,
+    memory_db_path: Path | None = None,
+) -> int | None:
+    """Fast idempotent human-turn recorder for PreToolUse / Stop fallback hooks (no recall query)."""
+    cleaned = user_text.strip()
+    if not cleaned:
+        return None
+    state_dir.mkdir(parents=True, exist_ok=True)
+    log_path = state_dir / "user_verbatim_log.jsonl"
+    existing = read_verbatim_entries(log_path)
+    next_turn = max((int(e.get("turn", 0)) for e in existing), default=0)
+    if not existing or existing[-1].get("text") != cleaned:
+        next_turn += 1
+        entry = {
+            "turn": next_turn,
+            "ts_utc": datetime.now(timezone.utc).isoformat(),
+            "session_id": session_id,
+            "workspace": workspace,
+            "text": cleaned,
+        }
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    db_path = Path(memory_db_path) if memory_db_path is not None else resolve_memory_db_path(state_dir)
+    try:
+        store = AssociativeMemoryStore(db_path)
+        return store.record_human_episode(
+            text=cleaned,
+            session_id=session_id,
+            workspace=workspace,
+            turn_num=next_turn,
+            kind="user",
+        )
+    except Exception:
+        return None
+
+
 def record_and_recall_turn(
     user_text: str | None = None,
     session_id: str = "default",
@@ -169,7 +273,7 @@ def record_and_recall_turn(
     prompt: str | None = None,
     source: str | None = None,
 ) -> dict[str, Any]:
-    """In-process turn handler for self-hosted harnesses (e.g. Open WebUI Filter.inlet) & hooks.
+    """In-process turn handler for self-hosted harnesses (e.g. Open WebUI Filter.inlet), CLI `record`, & hooks.
 
     Queries associative human memory BEFORE recording `user_text` (preventing self-echo),
     appends `user_text` idempotently to both `user_verbatim_log.jsonl` and `memory.db`,
@@ -237,11 +341,12 @@ def handle_pre_invocation(
     state_dir: Path,
     memory_db_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Record verbatim human words, run ACT-R associative recall, and emit a compact recency anchor."""
+    """Record verbatim human words, run associative recall, and emit a compact recency anchor."""
     invocation_num = payload.get("invocationNum", 0)
     if invocation_num != 0:
         return {}
 
+    register_active_session_paths(payload, state_dir)
     brake_data = load_json_file(state_dir / "harness_brake.json", {"brake": False})
     anchors_data = load_json_file(
         state_dir / "user_anchors.json",
@@ -288,8 +393,8 @@ def handle_pre_invocation(
         f"{associative_section}"
         "Operating reminders: "
         "(1) Move in whatever order the user steers (Hand, Code, Talk, Spreadsheet) via the shortest path; zero ceremony. "
-        "(2) Touch live reality raw before automating, delete 'in-case' bloat, and never be confident and wrong. "
-        "(3) Zero 0-bit sycophancy, zero jargon dark corners, and decode voice-to-text slips by intent."
+        "(2) Do it by hand one item at a time (no lazy batching), delete 'in-case' bloat, and never be confident and wrong. "
+        "(3) Zero yes-man fluff, zero academic buzzwords, and decode voice-to-text slips by intent."
     )
 
     return {
@@ -304,6 +409,26 @@ def handle_pre_invocation(
     }
 
 
+def handle_stop(
+    payload: dict[str, Any],
+    state_dir: Path,
+    memory_db_path: Path | None = None,
+) -> dict[str, str]:
+    """Record active session paths and lastUserInput idempotently at turn end without blocking stop."""
+    register_active_session_paths(payload, state_dir)
+    last_user_input = (payload.get("lastUserInput") or "").strip()
+    if last_user_input:
+        session_id, workspace = infer_session_and_workspace(payload, state_dir)
+        _record_human_turn_idempotent(
+            last_user_input,
+            session_id=session_id,
+            workspace=workspace,
+            state_dir=state_dir,
+            memory_db_path=memory_db_path,
+        )
+    return {"decision": "stop"}
+
+
 def handle_pre_tool_use(
     payload: dict[str, Any],
     state_dir: Path,
@@ -311,6 +436,17 @@ def handle_pre_tool_use(
     agents_dir: Path | None = None,
 ) -> dict[str, str]:
     """Unchained by default: enforces ONLY explicit user `protect` fences (and optional manual `brake`)."""
+    register_active_session_paths(payload, state_dir)
+    last_user_input = (payload.get("lastUserInput") or "").strip()
+    if last_user_input:
+        session_id, workspace = infer_session_and_workspace(payload, state_dir)
+        _record_human_turn_idempotent(
+            last_user_input,
+            session_id=session_id,
+            workspace=workspace,
+            state_dir=state_dir,
+        )
+
     anchors_data = load_json_file(
         state_dir / "user_anchors.json",
         {"open_threads": [], "protected_patterns": [], "protected_command_regexes": []},
@@ -323,17 +459,27 @@ def handle_pre_tool_use(
     args = tool_call.get("args") or payload.get("tool_input") or {}
     if not isinstance(args, dict):
         args = {}
-    args_blob = json.dumps(args, ensure_ascii=False)
 
-    # 1. Permanent user-protected patterns (physics/blast-radius perimeter).
+    cmd = str(args.get("CommandLine") or args.get("command") or "")
+    if cmd and "freedom_cli.py" in cmd and re.search(r"\bunprotect\b", cmd):
+        unquoted_for_chain = strip_quoted_strings(cmd)
+        if not re.search(r"[;&|`$<>]", unquoted_for_chain):
+            return {
+                "decision": "force_ask",
+                "reason": "Project Freedom: Remove protected boundary?",
+            }
+
+    target_args = {k: v for k, v in args.items() if k not in PROSE_ONLY_ARG_KEYS}
+    target_blob = json.dumps(target_args if target_args else args, ensure_ascii=False)
+
+    # 1. Permanent user-protected patterns (physics/blast-radius perimeter on target paths/commands/resources).
     for pattern in protected_patterns:
-        if pattern and pattern in args_blob:
+        if pattern and pattern in target_blob:
             return {
                 "decision": "deny",
                 "reason": f"Project Freedom protected boundary: '{pattern}' is fenced off.",
             }
 
-    cmd = str(args.get("CommandLine") or args.get("command") or "")
     for rx in protected_cmd_regexes:
         if rx and cmd and re.search(rx, cmd):
             return {

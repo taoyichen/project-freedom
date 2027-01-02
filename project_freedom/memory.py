@@ -704,8 +704,11 @@ class AssociativeMemoryStore:
                 total_sig = raw_scores.get(eid, 0.0) + corr_bonus.get(eid, 0.0)
                 if total_sig < 0.90:
                     continue
+                age_hours = max(0.0, (now_ts - d["ts_epoch"]) / 3600.0)
+                recency_mult = 1.0 + 0.70 * math.exp(-age_hours / 18.0)
                 activation = (
-                    total_sig + 0.35 * self._actr_base_level(eid, now_ts)
+                    total_sig * recency_mult
+                    + 0.35 * self._actr_base_level(eid, now_ts)
                     + (0.55 if d["has_intention"] else 0.0)
                     + (0.85 if (d["is_pivot"] and det["matched_direct"]) else 0.0)
                 )

@@ -1045,18 +1045,15 @@ class ProjectFreedomV2Tests(unittest.TestCase):
             )
             self.assertEqual(
                 audit_copy_text(
-                    "I checked the trace by hand on six queries. Removing the stopword list cut build time by 8x.\n\n"
-                    "Want me to run the blind test set next?",
+                    "### What We Found\n"
+                    "- **Gemma 4 holes:** Filtered topics leave empty slots that post-training covers with refusal scripts.\n"
+                    "- **Next step:** Run the same one-by-one forward probe on Mistral Small 24B before picking our base.\n",
                     mode="chat",
                 ),
                 [],
             )
-            brick_chat = " ".join(["This single chat paragraph drones on without a break"] * 15) + "."
+            brick_chat = " ".join(["This single unbroken chat paragraph drones on without any bullet or line break"] * 14) + "."
             self.assertGreaterEqual(len(audit_copy_text(brick_chat, mode="chat")), 1)
-            self.assertGreaterEqual(
-                len(audit_copy_text("### 1. Brochure Header\n---\n| A | B |\n|---|---|", mode="chat")),
-                2,
-            )
 
             cli_path = agents_dir / "scripts" / "freedom_cli.py"
             ok_chat = subprocess.run(

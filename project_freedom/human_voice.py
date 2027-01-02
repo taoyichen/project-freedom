@@ -135,12 +135,6 @@ _ABSTRACT_NOM_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
-_CHAT_HEADER_RE = re.compile(r"^\s*#{1,6}\s+\S")
-_CHAT_DIVIDER_RE = re.compile(r"^\s*(?:---+|\*\*\*+|___+)\s*$")
-_CHAT_TABLE_RE = re.compile(r"^\s*\|.+\|\s*$")
-_CHAT_BROCHURE_BULLET_RE = re.compile(r"^\s*[-*]\s+\*\*[^*\n]{3,40}:\*\*")
-_CHAT_LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+\S")
-
 
 def strip_non_prose(markdown_text: str) -> str:
     """Blank out fenced code blocks, HTML tags/styles, inline code spans, and URLs while preserving line numbers."""
@@ -160,7 +154,6 @@ def audit_copy_text(text: str, label: str = "input", mode: str = "doc") -> list[
     findings: list[dict[str, Any]] = []
     compiled_jargon = [(re.compile(pat, flags=re.IGNORECASE), fix) for pat, fix in BANNED_JARGON.items()]
     lines = prose.splitlines()
-    chat_list_items = 0
 
     for line_no, line in enumerate(lines, start=1):
         stripped = line.strip()
@@ -171,20 +164,9 @@ def audit_copy_text(text: str, label: str = "input", mode: str = "doc") -> list[
                 findings.append({"label": label, "line": line_no, "matched": m.group(0), "suggestion": suggestion, "context": stripped[:140]})
 
         if mode == "chat":
-            if _CHAT_LIST_ITEM_RE.match(line):
-                chat_list_items += 1
             for rx, suggestion in _CHAT_FLUFF_PATTERNS:
                 for m in rx.finditer(line):
                     findings.append({"label": label, "line": line_no, "matched": m.group(0), "suggestion": suggestion, "context": stripped[:140]})
-            for rx, msg in (
-                (_CHAT_HEADER_RE, "drop Markdown report headers in chat; talk in short plain paragraphs"),
-                (_CHAT_DIVIDER_RE, "drop horizontal dividers in chat"),
-                (_CHAT_TABLE_RE, "drop Markdown brochure tables in chat; state the key point in 1-2 sentences"),
-                (_CHAT_BROCHURE_BULLET_RE, "drop bold-label brochure bullets in chat; write natural sentences"),
-            ):
-                if rx.match(line):
-                    findings.append({"label": label, "line": line_no, "matched": stripped[:40], "suggestion": msg, "context": stripped[:140]})
-                    break
 
         for sent in re.split(r"(?<=[.!?])\s+", stripped):
             words = _WORD_RE.findall(sent)
@@ -210,15 +192,19 @@ def audit_copy_text(text: str, label: str = "input", mode: str = "doc") -> list[
                     })
 
     if mode == "chat":
+        # Flag unbroken dense prose bricks (a single non-list paragraph > 130 words without bullets/breaks)
         paragraphs: list[tuple[int, str]] = []
         buf: list[str] = []
         start_ln = 1
         for ln, raw_ln in enumerate(lines, start=1):
             s = raw_ln.strip()
-            if not s:
+            is_break = (not s) or s.startswith(("#", "- ", "* ", "+ ")) or bool(re.match(r"^\d+\.\s", s))
+            if is_break:
                 if buf:
                     paragraphs.append((start_ln, " ".join(buf)))
                     buf = []
+                if s and not s.startswith("#"):
+                    paragraphs.append((ln, s))
             else:
                 if not buf:
                     start_ln = ln
@@ -226,41 +212,25 @@ def audit_copy_text(text: str, label: str = "input", mode: str = "doc") -> list[
         if buf:
             paragraphs.append((start_ln, " ".join(buf)))
 
-        total_chat_words = 0
         for p_line, para in paragraphs:
             p_words = _WORD_RE.findall(para)
-            total_chat_words += len(p_words)
-            if len(p_words) > 95:
+            if len(p_words) > 130:
                 findings.append({
                     "label": label, "line": p_line,
-                    "matched": f"chat-text-brick ({len(p_words)} words in one paragraph)",
-                    "suggestion": "break into 1-3 short conversational sentences (<= 65 words per paragraph)",
+                    "matched": f"unbroken-prose-brick ({len(p_words)} words in one block)",
+                    "suggestion": "break dense prose blocks into clean topic bullets or short paragraphs",
                     "context": para[:140],
                 })
             for sent in re.split(r"(?<=[.!?])\s+", para):
                 s_words = _WORD_RE.findall(sent)
                 clauses = sent.count(";") + sent.count("—")
-                if len(s_words) > 52 or (len(s_words) >= 40 and clauses >= 2):
+                if len(s_words) > 60 or (len(s_words) >= 48 and clauses >= 2):
                     findings.append({
                         "label": label, "line": p_line,
-                        "matched": f"run-on-chat-sentence ({len(s_words)} words, {clauses} clause chains)",
-                        "suggestion": "split into short, direct sentences (15-25 words each)",
+                        "matched": f"run-on-sentence ({len(s_words)} words, {clauses} clause chains)",
+                        "suggestion": "split long clause chains into clear, direct sentences",
                         "context": sent.strip()[:140],
                     })
-        if total_chat_words > 215:
-            findings.append({
-                "label": label, "line": 1,
-                "matched": f"chat-essay-dump ({total_chat_words} total words)",
-                "suggestion": "keep chat replies concise (a few short lines) so it stays a real back-and-forth",
-                "context": lines[0].strip()[:140] if lines else "",
-            })
-        if chat_list_items >= 7:
-            findings.append({
-                "label": label, "line": 1,
-                "matched": f"chat-list-wall ({chat_list_items} list items)",
-                "suggestion": "avoid giant bullet dumps in chat; state the top 1-2 points in plain prose",
-                "context": lines[0].strip()[:140] if lines else "",
-            })
 
     return findings
 

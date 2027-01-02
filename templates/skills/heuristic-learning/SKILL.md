@@ -7,11 +7,12 @@ description: Build compact, fast programs that beat brittle human rules and blin
 
 Never write blunt human-style word blacklists, sprawling `if-else` exception piles, or blind batch scripts from imagination. Whenever you write or improve a solver, scorer, classifier, game bot, control loop, or probe, run this exact six-step loop:
 
-## 1. Touch Raw Data First & Split Two Separate Arenas
+## 1. Touch Raw Data First & Ground the Evaluator in Real Outcomes (Never Fake Proxies)
 - Inspect real inputs and outputs by hand one item at a time before writing any solver.
-- Build two separate deterministic scripts before tuning:
-  - **Dev Arena (`dev_arena.py`)**: realistic cases you will run after every trial, logging per-case traces, code size (lines/bytes), and runtime speed.
-  - **Sealed Blind Referee (`blind_referee.py`)**: completely separate unseen and shifted cases (typos, new phrasings, edge regimes). **Never read or tune against the blind referee during iteration.**
+- **Ground the evaluator in real physical or actual-conversation outcomes, never synthetic toy rules you invented yourself:** If a proxy gate rewards low-information shortcuts (for example, rewarding short replies by banning structured engineering lists), optimizing against it makes the program worse in real use.
+- Build two separate deterministic scripts over real data before tuning:
+  - **Dev Arena (`dev_arena.py`)**: real cases from actual work you run after every trial, logging per-case traces, code size (lines/bytes), and runtime speed.
+  - **Sealed Blind Referee (`blind_referee.py`)**: completely separate unseen real and shifted cases (typos, new phrasings, edge regimes). **Never read or tune against the blind referee during iteration.**
 
 ## 2. Log Full Trajectories & Contrastive Deltas (Never Scalar Scores Alone)
 - A single pass rate (`62%`) hides what broke. Every dev run must print per-case outcomes and round-over-round deltas: `fixed`, `regressed`, and `still_failing`.

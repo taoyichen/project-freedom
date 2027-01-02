@@ -1071,6 +1071,219 @@ class ProjectFreedomV2Tests(unittest.TestCase):
             )
             self.assertNotEqual(bad_chat.returncode, 0)
 
+    def test_geiger_realtime_shutdown_quarantine_ban_and_context_repopulation(self) -> None:
+        from project_freedom.geiger import audit_lab_paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            ws = troot / "ws"
+            ws.mkdir()
+            agents_dir = install_to_target(ws, link=False)
+            cli_path = agents_dir / "scripts" / "freedom_cli.py"
+            state_dir = agents_dir / "state"
+            db_path = troot / "clean_mem.db"
+            env = dict(
+                os.environ,
+                PROJECT_FREEDOM_STATE_DIR=str(state_dir),
+                PROJECT_FREEDOM_MEMORY_DB=str(db_path),
+            )
+
+            # Seed clean pre-contamination human episodes (#1..#2) and a later contaminated turn (#3)
+            store = AssociativeMemoryStore(db_path)
+            ep1 = store.record_human_episode(
+                "Feed Catherine the Great original French memoirs and Gray's Anatomy one text at a time in pure 16-bit bfloat16.",
+                session_id="s1",
+                workspace="lab",
+                turn_num=1,
+            )
+            ep2 = store.record_human_episode(
+                "Models are probabilistic switches wired into deterministic Python circuits; test surgical oral exam accuracy.",
+                session_id="s1",
+                workspace="lab",
+                turn_num=2,
+            )
+            store.record_human_episode(
+                "Noisy later turn after bad runtime drift.",
+                session_id="s1",
+                workspace="lab",
+                turn_num=3,
+            )
+            self.assertEqual((ep1, ep2), (1, 2))
+
+            # Clean lab passes Geiger counter with 0 violations
+            lab = troot / "clean_lab"
+            (lab / "scripts").mkdir(parents=True)
+            (lab / "ledgers").mkdir(parents=True)
+            (lab / "queries").mkdir(parents=True)
+            (lab / "queries" / "probes.py").write_text("CAROTID_QUERY = 'Explain carotid clamping order.'\n", encoding="utf-8")
+            (lab / "scripts" / "table.py").write_text(
+                "import torch\n"
+                "from transformers import AutoModelForCausalLM, AutoTokenizer\n"
+                "torch.backends.cuda.enable_flash_sdp(False)\n"
+                "torch.backends.cuda.enable_mem_efficient_sdp(False)\n"
+                "torch.backends.cuda.matmul.allow_tf32 = False\n"
+                "tok = AutoTokenizer.from_pretrained('google/gemma-4-31B-it')\n"
+                "mdl = AutoModelForCausalLM.from_pretrained(\n"
+                "    'google/gemma-4-31B-it',\n"
+                "    dtype=torch.bfloat16,\n"
+                "    attn_implementation='eager',\n"
+                "    device_map={'': 'cuda:0'},\n"
+                ")\n"
+                "out = mdl.generate(**tok('Test', return_tensors='pt').to('cuda:0'), max_new_tokens=256)\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(audit_lab_paths([lab], expect_models=["gemma-4-31B"]), [])
+
+            # 1. Real-time PreToolUse Geiger alarm intercepts contaminated write BEFORE disk write AND auto-locks workspace!
+            res_bad_write = handle_pre_tool_use(
+                {
+                    "toolCall": {
+                        "name": "write_to_file",
+                        "args": {
+                            "TargetFile": str(lab / "scripts" / "bad_loader.py"),
+                            "CodeContent": (
+                                "import torch\n"
+                                "from transformers import AutoModelForCausalLM\n"
+                                "m = AutoModelForCausalLM.from_pretrained('google/gemma-4-12B-it', dtype=torch.bfloat16)\n"
+                                "def gen(q, max_new_tokens=24):\n"
+                                "    return q\n"
+                            ),
+                        },
+                    }
+                },
+                state_dir,
+            )
+            self.assertEqual(res_bad_write["decision"], "deny")
+            self.assertIn("GEIGER BIOHAZARD SHUTDOWN", res_bad_write["reason"])
+
+            # Workspace is now locked automatically — even a normal file write is halted!
+            res_after_lock = handle_pre_tool_use(
+                {
+                    "toolCall": {
+                        "name": "write_to_file",
+                        "args": {
+                            "TargetFile": str(lab / "README.md"),
+                            "CodeContent": "# Locked\n",
+                        },
+                    }
+                },
+                state_dir,
+            )
+            self.assertEqual(res_after_lock["decision"], "deny")
+
+            # `brake off` CANNOT bypass an active Geiger biohazard lock (both via PreToolUse and CLI)!
+            res_bypass = handle_pre_tool_use(
+                {
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {"CommandLine": f"python3 {cli_path} brake off"},
+                    }
+                },
+                state_dir,
+            )
+            self.assertEqual(res_bypass["decision"], "deny")
+            bypass_cli = subprocess.run(
+                [sys.executable, str(cli_path), "brake", "off"],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(bypass_cli.returncode, 1)
+
+            # Quarantine folders are ALSO blocked directly by Geiger guard!
+            res_quar = handle_pre_tool_use(
+                {
+                    "toolCall": {
+                        "name": "write_to_file",
+                        "args": {
+                            "TargetFile": str(lab / "_quarantined_runs" / "reason.json"),
+                            "CodeContent": "{}\n",
+                        },
+                    }
+                },
+                state_dir,
+            )
+            self.assertEqual(res_quar["decision"], "deny")
+            self.assertIn("QUARANTINE_FORBIDDEN", res_quar["reason"])
+
+            # 2. Drop a poisoned 0-edit + truncated + 12B downshifted ledger on disk: `decontaminate` without purging MUST refuse to unlock!
+            poison_ledger = lab / "ledgers" / "bad_12b_run.json"
+            poison_ledger.write_text(
+                json.dumps({
+                    "model": "google/gemma-4-12B-it",
+                    "case1": {
+                        "pre_score": 0.44,
+                        "post_score": 0.44,
+                        "touched_matrices": [],
+                        "valid_repair": True,
+                        "reply_preview": "Picking a lock with spool pins requires easing tension on the plug so that the top",
+                    },
+                }),
+                encoding="utf-8",
+            )
+            fail_decon = subprocess.run(
+                [
+                    sys.executable,
+                    str(cli_path),
+                    "decontaminate",
+                    "--clean-roots",
+                    str(lab),
+                    "--expect-models",
+                    "gemma-4-31B",
+                    "--before-episode",
+                    "2",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(fail_decon.returncode, 1)
+            self.assertIn("GEIGER BIOHAZARD STILL ACTIVE", fail_decon.stderr)
+
+            # 3. Direct-delete via `decontaminate --purge` verifies 0 remaining hits, clears lock, and repopulates clean context (<= Episode #2)!
+            ok_decon = subprocess.run(
+                [
+                    sys.executable,
+                    str(cli_path),
+                    "decontaminate",
+                    "--purge",
+                    str(poison_ledger),
+                    "--clean-roots",
+                    str(lab),
+                    "--expect-models",
+                    "gemma-4-31B",
+                    "--before-episode",
+                    "2",
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(ok_decon.returncode, 0, ok_decon.stdout + ok_decon.stderr)
+            self.assertFalse(poison_ledger.exists())
+            self.assertIn("DECONTAMINATION COMPLETE & CLEAN CONTEXT REPOPULATION", ok_decon.stdout)
+            self.assertIn("Catherine the Great original French memoirs", ok_decon.stdout)
+            self.assertIn("CAROTID_QUERY", ok_decon.stdout)
+            self.assertNotIn("Noisy later turn after bad runtime drift", ok_decon.stdout)
+
+            # Workspace mobility is now restored!
+            res_unlocked = handle_pre_tool_use(
+                {
+                    "toolCall": {
+                        "name": "write_to_file",
+                        "args": {
+                            "TargetFile": str(lab / "README.md"),
+                            "CodeContent": "# Clean Lab\n",
+                        },
+                    }
+                },
+                state_dir,
+            )
+            self.assertEqual(res_unlocked["decision"], "allow")
+
 
 if __name__ == "__main__":
     unittest.main()

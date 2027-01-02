@@ -339,11 +339,17 @@ def record_and_recall_turn(
     cue_text = f"<associative_memory_cue>\n{formatted.strip()}\n</associative_memory_cue>" if formatted.strip() else ""
 
     brake_data = load_json_file(eff_state_dir / "harness_brake.json", {"brake": False})
+    geiger_data = load_json_file(eff_state_dir / "geiger_alarm.json", {"tripped": False})
     anchors_data = load_json_file(
         eff_state_dir / "user_anchors.json",
         {"open_threads": [], "protected_patterns": [], "protected_command_regexes": []},
     )
-    mobility_label = "brake=ON (writes paused)" if brake_data.get("brake") else "UNCHAINED (free mobility)"
+    if geiger_data.get("tripped") or brake_data.get("geiger_lock"):
+        mobility_label = "GEIGER BIOHAZARD LOCK ON (writes halted — run decontaminate)"
+    elif brake_data.get("brake"):
+        mobility_label = "brake=ON (writes paused)"
+    else:
+        mobility_label = "UNCHAINED (free mobility)"
     save_badge = (
         f" | Message Saved: Turn #{next_turn}"
         + (f" (Episode #{episode_id})" if episode_id is not None else "")
@@ -512,9 +518,26 @@ def handle_pre_tool_use(
                 "reason": f"Project Freedom protected boundary: command matches protected rule '{rx}'.",
             }
 
-    # 2. Optional manual write-brake (OFF by default — zero blocks during normal fluid work!).
+    # 2. Real-time Geiger radiation tripwire: block contamination before bytes hit disk and auto-lock workspace.
+    from project_freedom.geiger import inspect_tool_call_geiger, load_geiger_state, trip_geiger_alarm
+
+    geiger_hits = inspect_tool_call_geiger(tool_name, args, state_dir)
+    if geiger_hits:
+        trip_geiger_alarm(state_dir, geiger_hits, source=f"PreToolUse:{tool_name}")
+        first = geiger_hits[0]
+        return {
+            "decision": "deny",
+            "reason": (
+                f"[GEIGER BIOHAZARD SHUTDOWN] {first['code']} ({first['path']}:{first['location']}): {first['detail']} "
+                "Workspace write-locked immediately. Delete poisoned traces directly and run `freedom_cli.py decontaminate`."
+            ),
+        }
+
+    # 3. Optional manual write-brake OR active Geiger biohazard lock.
     brake_data = load_json_file(state_dir / "harness_brake.json", {"brake": False})
-    if not brake_data.get("brake", False):
+    geiger_state = load_geiger_state(state_dir)
+    geiger_locked = bool(geiger_state.get("tripped") or brake_data.get("geiger_lock"))
+    if not brake_data.get("brake", False) and not geiger_locked:
         return {"decision": "allow"}
 
     target_file = str(
@@ -538,32 +561,45 @@ def handle_pre_tool_use(
     ) or bool(args.get("TargetFile"))
 
     if is_file_write_tool and (
-        target_file.endswith("/harness_brake.json") or target_file == "harness_brake.json"
+        target_file.endswith(("/harness_brake.json", "/geiger_alarm.json"))
+        or target_file in ("harness_brake.json", "geiger_alarm.json")
     ):
         return {
             "decision": "deny",
-            "reason": "Project Freedom: direct edits to harness_brake.json are blocked while brake is active. Run `freedom_cli.py brake off`.",
+            "reason": "Project Freedom: direct edits to harness_brake.json or geiger_alarm.json are blocked while locked.",
         }
 
     if cmd:
         unquoted_cmd = strip_quoted_strings(cmd)
         is_official_cli = "freedom_cli.py" in cmd
-        if "harness_brake.json" in cmd and not is_official_cli:
+        if ("harness_brake.json" in cmd or "geiger_alarm.json" in cmd) and not is_official_cli:
             if has_real_shell_redirect(cmd) or DESTRUCTIVE_FILE_CMD_RE.search(unquoted_cmd):
                 return {
                     "decision": "deny",
-                    "reason": "Project Freedom: raw shell writes to harness_brake.json are blocked. Use `freedom_cli.py brake off`.",
+                    "reason": "Project Freedom: raw shell writes to brake/Geiger lock files are blocked.",
                 }
+        if is_official_cli and re.search(r"\bdecontaminate\b", cmd) and not re.search(r"[;&|`$<>]", unquoted_cmd):
+            return {"decision": "allow"}
         if is_official_cli and re.search(r"\bbrake\s+off\b", cmd):
+            if geiger_locked:
+                return {
+                    "decision": "deny",
+                    "reason": "[GEIGER BIOHAZARD LOCK] Cannot bypass Geiger shutdown with `brake off`. Delete poisoned artifacts directly and run `freedom_cli.py decontaminate`.",
+                }
             return {
                 "decision": "force_ask",
                 "reason": "Project Freedom: Release manual write brake?",
             }
 
-    if is_file_write_tool and not is_scratch_or_safe_path(target_file, state_dir, agents_dir):
+    if is_file_write_tool and (geiger_locked or not is_scratch_or_safe_path(target_file, state_dir, agents_dir)):
+        lock_msg = (
+            "[GEIGER BIOHAZARD LOCK ON]: all writes halted until poisoned traces are deleted directly and `freedom_cli.py decontaminate` succeeds."
+            if geiger_locked
+            else "Project Freedom (Manual Brake ON): project file writes are paused (`scratch/` and `/tmp/` remain open). Run `freedom_cli.py brake off` to release."
+        )
         return {
             "decision": "deny",
-            "reason": "Project Freedom (Manual Brake ON): project file writes are paused (`scratch/` and `/tmp/` remain open). Run `freedom_cli.py brake off` to release.",
+            "reason": lock_msg,
         }
 
     if cmd:

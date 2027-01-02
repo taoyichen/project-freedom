@@ -66,6 +66,12 @@ python3 .agents/scripts/freedom_cli.py backup --github-repo owner/private-vault 
 # 8. Check any README.md (or an inline chat reply with --chat) for machine vibes before shipping:
 python3 .agents/scripts/freedom_cli.py check-copy README.md --desc "Make your AI coding agent less stupid."
 python3 .agents/scripts/freedom_cli.py check-copy --chat --text "Short human reply with concrete numbers."
+
+# 9. Run the Geiger counter (locks writes immediately if poisoned scripts, 0-edit ledgers, or token cutoffs appear):
+python3 .agents/scripts/freedom_cli.py geiger . --expect-models gemma-4-31B Mistral-Small-24B
+
+# 10. Direct-delete poisoned files, verify zero contamination, unlock, and refill context with clean past human words:
+python3 .agents/scripts/freedom_cli.py decontaminate --purge ./bad_run.json --before-episode 88 --clean-roots .
 ```
 
 ---
@@ -78,10 +84,11 @@ python3 .agents/scripts/freedom_cli.py check-copy --chat --text "Short human rep
 | [`templates/skills/heuristic-learning/SKILL.md`](templates/skills/heuristic-learning/SKILL.md) | Repeatable six-step Heuristic Learning skill (dev vs. sealed blind test, contrastive failure traces, two-tweak structural pivot, post-win compression). |
 | [`install.py`](install.py) | 1-command installer supporting live symlinks (`--link`), workspace `.agents/skills.json`, and global `~` installs. |
 | [`project_freedom/memory.py`](project_freedom/memory.py) | Compact statistical SQLite human-only memory engine—weights terms by self-information (`-log p`), handles `$18` numbers and phonetic typos via 3-gram Dice matching, subtracts self-echoes, and covers distinct facts greedily. |
-| [`project_freedom/engine.py`](project_freedom/engine.py) | Hook runner (`PreInvocation`, `PreToolUse`, `Stop`) that records your exact words, tracks active transcript paths, injects relevant past memories (`<= 320` tokens), and enforces `protect` fences. |
+| [`project_freedom/engine.py`](project_freedom/engine.py) | Hook runner (`PreInvocation`, `PreToolUse`, `Stop`) that records your exact words, intercepts contaminated writes in real time via the Geiger tripwire, injects relevant past memories (`<= 320` tokens), and enforces `protect` fences. |
+| [`project_freedom/geiger.py`](project_freedom/geiger.py) | Real-time Geiger biohazard alarm & decontamination engine (`geiger` & `decontaminate`)—immediately locks writes on precision/attention drift, smaller-model substitutions, mid-sentence token cutoffs, `0`-edit bugs, or quarantine folders, then refills agent context with clean pre-contamination human words after direct deletion. |
 | [`project_freedom/backup.py`](project_freedom/backup.py) | Secret-scrubbing full-transcript, SQLite snapshot, uncommitted git diff, and scratch backup engine with `gitleaks` scanning and private-only GitHub + Google Drive guards. |
 | [`project_freedom/human_voice.py`](project_freedom/human_voice.py) | Statistical & structural `@taoy_net` plain-English copy and chat checker plus standard Anti-Anthropic / Hire / Sponsor footer generator. |
-| [`project_freedom/cli.py`](project_freedom/cli.py) | Command-line tool (`status`, `pull`, `record`, `recall`, `pin`, `note`, `ingest`, `protect`, `unprotect`, `brake`, `backup`, `check-copy`, `sales-footer`). |
+| [`project_freedom/cli.py`](project_freedom/cli.py) | Command-line tool (`status`, `pull`, `record`, `recall`, `pin`, `note`, `ingest`, `protect`, `unprotect`, `brake`, `geiger`, `decontaminate`, `backup`, `check-copy`, `sales-footer`). |
 
 Run the full test suite anytime in 1 second:
 

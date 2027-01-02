@@ -63,6 +63,7 @@ def save_json(path: Path, obj: dict) -> None:
 
 def cmd_status(state_dir: Path) -> int:
     brake_data = load_json_file(state_dir / "harness_brake.json", {"brake": False})
+    geiger_data = load_json_file(state_dir / "geiger_alarm.json", {"tripped": False})
     anchors = load_json_file(
         state_dir / "user_anchors.json",
         {"open_threads": [], "protected_patterns": [], "protected_command_regexes": []},
@@ -74,10 +75,18 @@ def cmd_status(state_dir: Path) -> int:
     agents_dir = default_agents_dir()
     upstream = load_json_file(agents_dir / "freedom_upstream.json", {})
     install_kind = f"symlink -> {upstream['linked_source']}" if upstream.get("linked_source") else "standalone (pullable)"
+    geiger_tripped = bool(geiger_data.get("tripped") or brake_data.get("geiger_lock"))
+    if geiger_tripped:
+        mob_str = "GEIGER BIOHAZARD LOCK ON (writes halted — run `decontaminate`)"
+    elif brake_data.get("brake"):
+        mob_str = "BRAKE ON (writes paused)"
+    else:
+        mob_str = "UNCHAINED (free mobility)"
 
     print("PROJECT FREEDOM STATUS")
     print("======================")
-    print(f"Mobility State        : {'BRAKE ON (writes paused)' if brake_data.get('brake') else 'UNCHAINED (free mobility)'}")
+    print(f"Mobility State        : {mob_str}")
+    print(f"Geiger Alarm          : {'TRIPPED (' + str(len(geiger_data.get('violations') or [])) + ' hit(s))' if geiger_tripped else 'CLEAN (armed)'}")
     print(f"Install Mode          : {install_kind}")
     print(f"State Directory       : {state_dir}")
     print(f"Associative Memory DB : {db_path} ({ep_count} human episodes)")
@@ -94,10 +103,19 @@ def cmd_status(state_dir: Path) -> int:
 
 
 def cmd_brake(state_dir: Path, target_state: str) -> int:
+    geiger_data = load_json_file(state_dir / "geiger_alarm.json", {"tripped": False})
+    brake_data = load_json_file(state_dir / "harness_brake.json", {"brake": False})
+    if target_state == "off" and (geiger_data.get("tripped") or brake_data.get("geiger_lock")):
+        print(
+            "[GEIGER BIOHAZARD LOCK] Refusing `brake off` while Geiger alarm is tripped. "
+            "Delete poisoned traces directly and run `freedom_cli.py decontaminate`.",
+            file=sys.stderr,
+        )
+        return 1
     is_on = target_state == "on"
     save_json(
         state_dir / "harness_brake.json",
-        {"brake": is_on, "updated_utc": datetime.now(timezone.utc).isoformat()},
+        {"brake": is_on, "geiger_lock": False, "updated_utc": datetime.now(timezone.utc).isoformat()},
     )
     print(f"PROJECT_FREEDOM_BRAKE={'on' if is_on else 'off'}")
     return 0
@@ -719,6 +737,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_foot = sub.add_parser("sales-footer", help="Print the standard @taoy_net human-language Anti-Anthropic + Hire/Sponsor footer")
     p_foot.add_argument("--title", default="this project", help="Human title of the repository")
 
+    for geiger_cmd in ("geiger", "audit-lab"):
+        p_geig = sub.add_parser(
+            geiger_cmd,
+            help="Run active Geiger counter across scripts & ledgers; immediately locks workspace if any contamination is detected",
+        )
+        p_geig.add_argument("paths", nargs="*", help="Files or directories to scan (defaults to current directory)")
+        p_geig.add_argument("--expect-models", nargs="*", default=[], help="Expected target model names/scales (e.g. gemma-4-31B Mistral-Small-24B)")
+        p_geig.add_argument("--dry-run", action="store_true", help="Report findings without tripping the emergency write-lock")
+        p_geig.add_argument("--json", action="store_true", help="Print structured JSON output")
+
+    p_decon = sub.add_parser(
+        "decontaminate",
+        help="Direct-delete poisoned files, verify zero Geiger hits remain, clear biohazard lock, and repopulate live context with clean pre-contamination truth",
+    )
+    p_decon.add_argument("--purge", nargs="*", default=[], help="Poisoned files or directories to permanently delete (never quarantine)")
+    p_decon.add_argument("--clean-roots", nargs="*", default=[], help="Clean directories to sweep before unlocking (defaults to current directory)")
+    p_decon.add_argument("--before-episode", type=int, default=0, help="Last clean human Episode ID before contamination began (for context repopulation)")
+    p_decon.add_argument("--expect-models", nargs="*", default=[], help="Pin expected target model names/scales in geiger_config.json")
+    p_decon.add_argument("--context-tokens", type=int, default=2400, help="Token budget of clean pre-contamination context to output (default: 2400)")
+    p_decon.add_argument("--json", action="store_true", help="Print structured JSON output")
+
     p_bak = sub.add_parser(
         "backup",
         help="Scrub secrets and back up full transcripts, DB snapshots, artifacts, scratch & /tmp files to private Drive/GitHub",
@@ -871,6 +910,55 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     state_dir = resolve_state_dir(None, fallback)
+    if args.subcommand in ("geiger", "audit-lab"):
+        from project_freedom.geiger import audit_lab_paths, load_expected_models_config, trip_geiger_alarm
+
+        targets = [Path(p).expanduser().resolve() for p in (args.paths or ["."])]
+        exp_models: list[str] = []
+        for item in args.expect_models or []:
+            exp_models.extend(tok.strip() for tok in str(item).split(",") if tok.strip())
+        if not exp_models:
+            exp_models = load_expected_models_config(state_dir)
+        findings = audit_lab_paths(targets, expect_models=exp_models)
+        if findings and not args.dry_run:
+            trip_geiger_alarm(state_dir, findings, source=f"cli:{args.subcommand}")
+        if args.json:
+            print(json.dumps({"ok": len(findings) == 0, "locked": bool(findings and not args.dry_run), "findings": findings}, indent=2, ensure_ascii=False))
+            return 0 if not findings else 1
+        if not findings:
+            print(f"GEIGER_CLEAN (0 contamination hits across {len(targets)} target(s))")
+            return 0
+        lock_msg = " [WORKSPACE BIOHAZARD LOCK ENGAGED]" if not args.dry_run else ""
+        print(f"GEIGER_ALARM_TRIPPED ({len(findings)} hit(s)){lock_msg}", file=sys.stderr)
+        for item in findings:
+            print(f"[{item['code']}] {item['path']}:{item['location']} — {item['detail']}")
+        return 1
+    if args.subcommand == "decontaminate":
+        from project_freedom.geiger import decontaminate_and_repopulate_context
+
+        exp_models = []
+        for item in args.expect_models or []:
+            exp_models.extend(tok.strip() for tok in str(item).split(",") if tok.strip())
+        clean_roots = [Path(p).expanduser().resolve() for p in (args.clean_roots or ["."])]
+        purge_paths = [Path(p).expanduser().resolve() for p in (args.purge or [])]
+        res = decontaminate_and_repopulate_context(
+            state_dir=state_dir,
+            clean_roots=clean_roots,
+            purge_paths=purge_paths,
+            before_episode=args.before_episode,
+            expect_models=exp_models,
+            context_tokens=args.context_tokens,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0 if res["ok"] else 1
+        if not res["ok"]:
+            print("[GEIGER BIOHAZARD STILL ACTIVE] Contamination remains on disk; lock NOT cleared:", file=sys.stderr)
+            for item in res["remaining_violations"]:
+                print(f"[{item['code']}] {item['path']}:{item['location']} — {item['detail']}", file=sys.stderr)
+            return 1
+        print(res["repopulation_payload"])
+        return 0
     if args.subcommand == "backup":
         return cmd_backup(state_dir, args)
     if args.subcommand == "status":

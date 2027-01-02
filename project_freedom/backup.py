@@ -1037,31 +1037,6 @@ def resolve_drive_access_token() -> str:
             except Exception:
                 pass
 
-    prev_kr = os.environ.get("PYTHON_KEYRING_BACKEND")
-    os.environ["PYTHON_KEYRING_BACKEND"] = "keyrings.alt.file.PlaintextKeyring"
-    try:
-        import colab_cli.auth as colab_auth  # type: ignore
-
-        raw_tok = colab_auth._get_token_from_keyring()
-        if raw_tok:
-            info = json.loads(raw_tok)
-            if isinstance(info, dict):
-                tok = _refresh_authorized_user_json(info)
-                if tok:
-                    info["token"] = tok
-                    try:
-                        colab_auth._save_token_to_keyring(json.dumps(info))
-                    except Exception:
-                        pass
-                    return tok
-    except Exception:
-        pass
-    finally:
-        if prev_kr is None:
-            os.environ.pop("PYTHON_KEYRING_BACKEND", None)
-        else:
-            os.environ["PYTHON_KEYRING_BACKEND"] = prev_kr
-
     if shutil.which("gcloud") and os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "").strip():
         adc_proc = subprocess.run(
             ["gcloud", "auth", "application-default", "print-access-token", "--quiet"],
@@ -1074,8 +1049,8 @@ def resolve_drive_access_token() -> str:
             return adc_proc.stdout.strip()
 
     raise RuntimeError(
-        "No Google Drive credentials available (set DRIVE_ACCESS_TOKEN, provide "
-        "~/.config/project-freedom/gdrive_token.json, connect the gdrive CLI, or authenticate google-colab-cli)."
+        "No raw Google Drive OAuth token configured (set DRIVE_ACCESS_TOKEN, provide "
+        "~/.config/project-freedom/gdrive_token.json, or connect the pre-installed gdrive CLI)."
     )
 
 

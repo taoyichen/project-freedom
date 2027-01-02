@@ -255,12 +255,7 @@ def cmd_record(
         state_dir=state_dir,
         skip_recent_turns=2,
     )
-    print(
-        f"Recorded human turn #{res['turn']} "
-        f"(Episode #{res['episode_id']}, session={eff_sess}, workspace={eff_ws})."
-    )
-    if res["formatted_block"].strip():
-        print(res["formatted_block"].rstrip())
+    print(res["injection_message"].rstrip())
     return 0
 
 

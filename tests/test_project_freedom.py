@@ -930,7 +930,8 @@ class ProjectFreedomV2Tests(unittest.TestCase):
                 text=True,
                 env=env,
             )
-            self.assertIn("Recorded human turn", rec_proc.stdout)
+            self.assertIn("Message Saved: Turn #", rec_proc.stdout)
+            self.assertIn("Recent verbatim user words:", rec_proc.stdout)
             self.assertIn("Catherine the Great", rec_proc.stdout)
 
             # `--local-dir` refuses fake_home (HOME) and cwd without deleting a single file!

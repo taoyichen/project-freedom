@@ -306,67 +306,50 @@ def record_and_recall_turn(
     try:
         store = AssociativeMemoryStore(db_path)
         if cleaned:
+            already_in_db = False
+            with store._connect() as con:
+                last_row = con.execute(
+                    "SELECT id, text FROM episodes WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+                if last_row and str(last_row["text"]) == cleaned:
+                    already_in_db = True
+                    episode_id = int(last_row["id"])
+
+            eff_skip = (skip_recent_turns + 1) if (already_in_db and skip_recent_turns > 0) else skip_recent_turns
             recalls = store.recall_associative(
                 query_text=cleaned,
                 current_session_id=session_id,
-                skip_recent_turns=skip_recent_turns,
+                skip_recent_turns=eff_skip,
                 max_results=max_results,
                 token_budget=token_budget,
             )
-            episode_id = store.record_human_episode(
-                text=cleaned,
-                session_id=session_id,
-                workspace=eff_workspace,
-                turn_num=next_turn,
-                kind="user",
-            )
+            if not already_in_db:
+                episode_id = store.record_human_episode(
+                    text=cleaned,
+                    session_id=session_id,
+                    workspace=eff_workspace,
+                    turn_num=next_turn,
+                    kind="user",
+                )
     except Exception:
         recalls = []
 
     formatted = format_associative_block(recalls)
     cue_text = f"<associative_memory_cue>\n{formatted.strip()}\n</associative_memory_cue>" if formatted.strip() else ""
-    return {
-        "episode_id": episode_id,
-        "turn": next_turn,
-        "recalls": recalls,
-        "formatted_block": formatted,
-        "cue_text": cue_text,
-        "memory_db_path": str(db_path),
-        "existing_entries": existing,
-    }
 
-
-def handle_pre_invocation(
-    payload: dict[str, Any],
-    state_dir: Path,
-    memory_db_path: Path | None = None,
-) -> dict[str, Any]:
-    """Record verbatim human words, run associative recall, and emit a compact recency anchor."""
-    invocation_num = payload.get("invocationNum", 0)
-    if invocation_num != 0:
-        return {}
-
-    register_active_session_paths(payload, state_dir)
-    brake_data = load_json_file(state_dir / "harness_brake.json", {"brake": False})
+    brake_data = load_json_file(eff_state_dir / "harness_brake.json", {"brake": False})
     anchors_data = load_json_file(
-        state_dir / "user_anchors.json",
+        eff_state_dir / "user_anchors.json",
         {"open_threads": [], "protected_patterns": [], "protected_command_regexes": []},
     )
-
-    session_id, workspace = infer_session_and_workspace(payload, state_dir)
-    last_user_input = (payload.get("lastUserInput") or "").strip()
-    turn_res = record_and_recall_turn(
-        user_text=last_user_input,
-        session_id=session_id,
-        workspace=workspace,
-        state_dir=state_dir,
-        memory_db_path=memory_db_path,
-        skip_recent_turns=2,
-    )
-    existing = turn_res["existing_entries"]
-    recalls = turn_res["recalls"]
-
     mobility_label = "brake=ON (writes paused)" if brake_data.get("brake") else "UNCHAINED (free mobility)"
+    save_badge = (
+        f" | Message Saved: Turn #{next_turn}"
+        + (f" (Episode #{episode_id})" if episode_id is not None else "")
+        if cleaned
+        else ""
+    )
     open_threads = anchors_data.get("open_threads") or []
     recent_entries = existing[-2:] if len(existing) >= 2 else existing
 
@@ -383,14 +366,12 @@ def handle_pre_invocation(
         if open_threads
         else ""
     )
-    associative_section = format_associative_block(recalls)
-
-    msg = (
-        f"[PROJECT FREEDOM | {mobility_label}]\n"
+    injection_message = (
+        f"[PROJECT FREEDOM | {mobility_label}{save_badge}]\n"
         f"Recent verbatim user words:\n"
         f"{recent_block}\n"
         f"{threads_section}"
-        f"{associative_section}"
+        f"{formatted}"
         "Operating reminders: "
         "(1) Move in whatever order the user steers (Hand, Code, Talk, Spreadsheet) via the shortest path; zero ceremony. "
         "(2) Do it by hand one item at a time (no lazy batching), delete 'in-case' bloat, and never be confident and wrong. "
@@ -398,10 +379,54 @@ def handle_pre_invocation(
     )
 
     return {
+        "episode_id": episode_id,
+        "turn": next_turn,
+        "recalls": recalls,
+        "formatted_block": formatted,
+        "cue_text": cue_text,
+        "injection_message": injection_message,
+        "memory_db_path": str(db_path),
+        "existing_entries": existing,
+    }
+
+
+def handle_pre_invocation(
+    payload: dict[str, Any],
+    state_dir: Path,
+    memory_db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Record verbatim human words, run associative recall, and emit a compact recency anchor."""
+    invocation_num = payload.get("invocationNum", 0)
+    if invocation_num != 0:
+        return {}
+
+    register_active_session_paths(payload, state_dir)
+    session_id, workspace = infer_session_and_workspace(payload, state_dir)
+    last_user_input = (payload.get("lastUserInput") or "").strip()
+
+    # Prevent duplicate System Message cards if both workspace and global hooks.json fire on the same turn
+    if last_user_input and payload.get("initialNumSteps") is not None:
+        debounce_path = state_dir / "last_pre_invocation.json"
+        debounce_key = f"{session_id}::{payload.get('initialNumSteps')}::{last_user_input}"
+        prev_debounce = load_json_file(debounce_path, {})
+        if prev_debounce.get("key") == debounce_key:
+            return {}
+        debounce_path.write_text(json.dumps({"key": debounce_key}) + "\n", encoding="utf-8")
+
+    turn_res = record_and_recall_turn(
+        user_text=last_user_input,
+        session_id=session_id,
+        workspace=workspace,
+        state_dir=state_dir,
+        memory_db_path=memory_db_path,
+        skip_recent_turns=2,
+    )
+
+    return {
         "injectSteps": [
             {
                 "systemMessage": {
-                    "systemMessage": msg,
+                    "systemMessage": turn_res["injection_message"],
                 }
             }
         ],

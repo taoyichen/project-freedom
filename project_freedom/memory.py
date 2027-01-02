@@ -41,11 +41,13 @@ STOPWORDS: frozenset[str] = frozenset(
         "are", "aren", "around", "as", "ask", "asked", "asking", "at", "back", "basically",
         "be", "because", "been", "before", "being", "below", "better", "between", "bit",
         "both", "build", "building", "but", "by", "called", "can", "cannot", "case", "cases",
-        "change", "changed", "changes", "check", "checked", "checking", "clear", "clarity", "come",
+        "change", "changed", "changes", "check", "checked", "checking", "choose", "choosing", "chosen",
+        "clear", "clarity", "come",
         "could", "decide", "decided", "did", "didn", "different", "discuss", "discussion",
         "do", "does", "doesn", "doing", "don", "done", "down", "during", "each", "earlier",
         "either", "else", "even", "ever", "every", "everything", "example", "feel", "feels",
-        "find", "first", "for", "from", "fuck", "fucked", "fucking", "further", "general",
+        "figure", "figured", "find", "first", "for", "from", "frankly", "fuck", "fucked", "fucking",
+        "further", "general",
         "get", "getting", "give", "go", "going", "good", "got", "had", "handle", "has",
         "have", "having", "he", "hello", "help", "her", "here", "hers", "him", "his", "how",
         "however", "idea", "ideas", "if", "in", "instead", "into", "is", "isn", "it", "its",
@@ -55,13 +57,13 @@ STOPWORDS: frozenset[str] = frozenset(
         "must", "my", "myself", "need", "needed", "needs", "never", "new", "next", "no", "nor",
         "not", "notice", "noticed", "now", "of", "off", "okay", "old", "on", "once", "one",
         "only", "or", "other", "our", "ours", "out", "over", "own", "part", "parts", "people",
-        "pick", "picking", "plan", "planning", "point", "points", "pretty", "proceed",
+        "pick", "picking", "plan", "planning", "point", "points", "pretty", "probably", "proceed",
         "put", "question", "questions", "quite",
         "read", "really", "right", "run", "running", "said", "same", "say", "saying", "see",
         "seem", "seems", "sense", "set", "setting", "shit", "should", "side", "since", "so",
-        "some", "something", "sometimes", "spin",
+        "some", "something", "sometimes", "speak", "speaking", "spin", "spoke",
         "start", "started", "starting", "still", "stuff", "such", "sure",
-        "take", "talk", "talked", "talking", "tell", "term", "terms", "than", "that",
+        "take", "talk", "talked", "talking", "technically", "tell", "term", "terms", "than", "that",
         "the", "their", "them", "then", "there", "these", "they", "thing", "things", "think",
         "thinking", "this", "those", "though", "through", "time", "to", "today", "told",
         "tonight", "too", "try", "trying", "turn", "two", "under", "unlock",
@@ -294,6 +296,7 @@ def extract_salient_excerpt(
     focus_terms: set[str] | None = None,
     max_sentences: int = 7,
     max_chars: int = 520,
+    direct_terms: set[str] | None = None,
 ) -> str:
     """Select the highest-signal verbatim sentences across ALL paragraphs in original reading order."""
     cleaned = re.sub(r"\s+", " ", text.strip())
@@ -305,16 +308,26 @@ def extract_salient_excerpt(
         return cleaned[: max_chars - 3] + "..."
 
     focus_stems = {stem_token(t) for t in (focus_terms or set())}
+    direct_stems = {stem_token(t) for t in (direct_terms or set())}
+    anchor_stems = direct_stems if direct_stems else focus_stems
     hit_indices = {
         idx
         for idx, seg in enumerate(parts)
-        if focus_stems and ({stem_token(t) for t in extract_distinctive_terms(seg)} & focus_stems)
+        if anchor_stems and ({stem_token(t) for t in extract_distinctive_terms(seg)} & anchor_stems)
     }
+    if not hit_indices and focus_stems:
+        hit_indices = {
+            idx
+            for idx, seg in enumerate(parts)
+            if {stem_token(t) for t in extract_distinctive_terms(seg)} & focus_stems
+        }
 
     scored_sents: list[tuple[float, int, str]] = []
     for idx, seg in enumerate(parts):
         seg_stems = {stem_token(t) for t in extract_distinctive_terms(seg)}
         overlap = len(seg_stems & focus_stems)
+        direct_overlap = len(seg_stems & direct_stems) if direct_stems else overlap
+        spread_overlap = max(0, overlap - direct_overlap)
         directives = len(DIRECTIVE_SIGNAL_RE.findall(seg))
         pivots = 1 if PIVOT_CORRECTION_RE.search(seg) else 0
         intents = 1 if PROSPECTIVE_INTENTION_RE.search(seg) else 0
@@ -332,7 +345,8 @@ def extract_salient_excerpt(
 
         length_factor = 0.25 if len(seg_stems) >= 3 else -0.35
         sent_score = (
-            3.5 * overlap
+            4.8 * direct_overlap
+            + 1.8 * spread_overlap
             + proximity_bonus
             + 1.35 * min(3, directives)
             + 1.7 * pivots
@@ -673,33 +687,83 @@ class AssociativeMemoryStore:
                     }
 
             if direct_terms:
-                # 1-hop spreading activation across the user's personal concept graph
+                def _fts_clauses_for_terms(terms: list[str]) -> list[str]:
+                    clauses: list[str] = []
+                    for t in terms:
+                        clean_t = re.sub(r"[^a-z0-9_]", "", t)
+                        if len(clean_t) < 3:
+                            continue
+                        base_alpha = re.sub(r"^([a-z]{4,})\d+$", r"\1", clean_t)
+                        st = stem_token(clean_t)
+                        q_exact = f'"{clean_t}"'
+                        if q_exact not in clauses:
+                            clauses.append(q_exact)
+                        if st.isalpha() and (len(st) >= 5 or st == "surg"):
+                            q_stem = f'"{st}"*'
+                            if q_stem not in clauses:
+                                clauses.append(q_stem)
+                        if len(base_alpha) >= 5 and base_alpha.isalpha():
+                            q_pref = f'"{base_alpha}"*'
+                            if q_pref not in clauses:
+                                clauses.append(q_pref)
+                        elif base_alpha != clean_t and len(base_alpha) >= 4:
+                            q_base = f'"{base_alpha}"'
+                            if q_base not in clauses:
+                                clauses.append(q_base)
+                    return clauses
+
+                def _measure_term_df(t: str) -> int:
+                    clauses = _fts_clauses_for_terms([t])
+                    if not clauses:
+                        return 0
+                    df_row = con.execute(
+                        "SELECT COUNT(*) AS c FROM episodes_fts WHERE episodes_fts MATCH ?",
+                        (" OR ".join(clauses),),
+                    ).fetchone()
+                    return int(df_row["c"]) if df_row else 0
+
+                effective_docs = max(total_docs, 18)
+                max_bridge_df = max(2, min(8, int(0.12 * total_docs)))
+                max_source_bridge_df = max(3, min(14, int(0.20 * total_docs))) if total_docs >= 15 else total_docs
+
+                term_df: dict[str, int] = {}
+                term_idf: dict[str, float] = {}
+                for t in direct_terms:
+                    df = _measure_term_df(t)
+                    term_df[t] = df
+                    term_idf[t] = max(
+                        0.45, math.log(1.0 + (effective_docs + 1.0) / (max(1, df) + 0.5))
+                    )
+
+                # 1-hop spreading activation per specific query stem (so high-DF hubs never starve rare concepts)
                 stem_to_direct: dict[str, str] = {stem_token(t): t for t in direct_terms}
                 direct_stems = set(stem_to_direct.keys())
 
-                spread_weights: dict[str, tuple[float, str]] = {}
-                placeholders = ",".join("?" for _ in stem_to_direct)
-                edge_rows = con.execute(
-                    f"""
-                    SELECT term_a, term_b, weight
-                    FROM concept_edges
-                    WHERE term_a IN ({placeholders}) AND weight >= 0.55
-                    ORDER BY weight DESC
-                    LIMIT 40
-                    """,
-                    tuple(stem_to_direct.keys()),
-                ).fetchall()
-                for r in edge_rows:
-                    tb = str(r["term_b"])
-                    tb_stem = stem_token(tb)
-                    if tb_stem in direct_stems or tb in STOPWORDS or tb_stem in STOPWORDS:
+                spread_weights: dict[str, tuple[float, str, float]] = {}
+                for st_a, via_surface in stem_to_direct.items():
+                    if term_df.get(via_surface, 0) > max_source_bridge_df:
                         continue
-                    via_surface = stem_to_direct.get(str(r["term_a"]), str(r["term_a"]))
-                    raw_w = float(r["weight"])
-                    w = min(0.82, 0.42 + 0.16 * math.log1p(raw_w))
-                    prev = spread_weights.get(tb)
-                    if prev is None or w > prev[0]:
-                        spread_weights[tb] = (w, via_surface, raw_w)
+                    edge_rows = con.execute(
+                        """
+                        SELECT term_a, term_b, weight
+                        FROM concept_edges
+                        WHERE term_a = ? AND weight >= 0.55
+                        ORDER BY weight DESC
+                        LIMIT 8
+                        """,
+                        (st_a,),
+                    ).fetchall()
+                    src_idf_scale = min(1.15, max(0.65, term_idf.get(via_surface, 1.0) / 2.2))
+                    for r in edge_rows:
+                        tb = str(r["term_b"])
+                        tb_stem = stem_token(tb)
+                        if tb_stem in direct_stems or tb in STOPWORDS or tb_stem in STOPWORDS:
+                            continue
+                        raw_w = float(r["weight"])
+                        w = min(0.82, (0.42 + 0.16 * math.log1p(raw_w)) * src_idf_scale)
+                        prev = spread_weights.get(tb)
+                        if prev is None or w > prev[0]:
+                            spread_weights[tb] = (w, via_surface, raw_w)
 
                 # Deduplicate top_spread by stem so plural variants don't double-count
                 top_spread: list[tuple[str, tuple[float, str, float]]] = []
@@ -709,38 +773,25 @@ class AssociativeMemoryStore:
                 ):
                     st = stem_token(tb)
                     if st not in seen_spread_stems:
+                        df_tb = _measure_term_df(tb)
+                        term_df[tb] = df_tb
+                        term_idf[tb] = max(
+                            0.45, math.log(1.0 + (effective_docs + 1.0) / (max(1, df_tb) + 0.5))
+                        )
+                        if df_tb > max_bridge_df:
+                            continue
                         seen_spread_stems.add(st)
                         top_spread.append((tb, info))
                         if len(top_spread) >= 12:
                             break
                 spread_map = dict(top_spread)
 
-                all_search_terms = direct_terms + [t for t, _ in top_spread]
-                safe_fts_terms: list[str] = []
-                for t in all_search_terms:
-                    clean_t = re.sub(r"[^a-z0-9_]", "", t)
-                    base_alpha = re.sub(r"^([a-z]{4,})\d+$", r"\1", clean_t)
-                    st = stem_token(clean_t)
-                    if len(clean_t) >= 3:
-                        q_exact = f'"{clean_t}"'
-                        if q_exact not in safe_fts_terms:
-                            safe_fts_terms.append(q_exact)
-                    if st.isalpha() and (len(st) >= 5 or st == "surg"):
-                        q_stem = f'"{st}"*'
-                        if q_stem not in safe_fts_terms:
-                            safe_fts_terms.append(q_stem)
-                    if len(base_alpha) >= 5 and base_alpha.isalpha():
-                        q_pref = f'"{base_alpha}"*'
-                        if q_pref not in safe_fts_terms:
-                            safe_fts_terms.append(q_pref)
-                    elif base_alpha != clean_t and len(base_alpha) >= 4:
-                        q_base = f'"{base_alpha}"'
-                        if q_base not in safe_fts_terms:
-                            safe_fts_terms.append(q_base)
+                direct_fts_clauses = _fts_clauses_for_terms(direct_terms)
+                spread_fts_clauses = _fts_clauses_for_terms([t for t, _ in top_spread])
 
-                if safe_fts_terms:
-                    fts_expr = " OR ".join(safe_fts_terms)
-                    cand_rows = con.execute(
+                cand_by_id: dict[int, sqlite3.Row] = {}
+                if direct_fts_clauses:
+                    direct_rows = con.execute(
                         f"""
                         SELECT e.id, e.ts_epoch, e.ts_utc, e.session_id, e.workspace,
                                e.turn_num, e.kind, e.text, e.has_intention,
@@ -752,38 +803,35 @@ class AssociativeMemoryStore:
                           {excl_join_sql}
                           AND e.salience >= 0.30
                         ORDER BY raw_bm25 ASC
-                        LIMIT 32
+                        LIMIT 40
                         """,
-                        (fts_expr, *excluded_ids),
+                        (" OR ".join(direct_fts_clauses), *excluded_ids),
                     ).fetchall()
+                    for row in direct_rows:
+                        cand_by_id[int(row["id"])] = row
 
-                    effective_docs = max(total_docs, 18)
-                    max_bridge_df = max(2, int(0.18 * total_docs))
-                    term_df: dict[str, int] = {}
-                    term_idf: dict[str, float] = {}
-                    for t in all_search_terms:
-                        clean_t = re.sub(r"[^a-z0-9_]", "", t)
-                        if len(clean_t) < 3:
-                            continue
-                        base_alpha = re.sub(r"^([a-z]{4,})\d+$", r"\1", clean_t)
-                        st = stem_token(clean_t)
-                        df_parts = [f'"{clean_t}"']
-                        if st.isalpha() and (len(st) >= 5 or st == "surg"):
-                            df_parts.append(f'"{st}"*')
-                        elif len(base_alpha) >= 5 and base_alpha.isalpha():
-                            df_parts.append(f'"{base_alpha}"*')
-                        elif base_alpha != clean_t:
-                            df_parts.append(f'"{base_alpha}"')
-                        df_expr = " OR ".join(dict.fromkeys(df_parts))
-                        df_row = con.execute(
-                            "SELECT COUNT(*) AS c FROM episodes_fts WHERE episodes_fts MATCH ?",
-                            (df_expr,),
-                        ).fetchone()
-                        df = int(df_row["c"]) if df_row else 0
-                        term_df[t] = df
-                        term_idf[t] = max(
-                            0.60, math.log(1.0 + (effective_docs + 1.0) / (max(1, df) + 0.5))
-                        )
+                if spread_fts_clauses:
+                    spread_rows = con.execute(
+                        f"""
+                        SELECT e.id, e.ts_epoch, e.ts_utc, e.session_id, e.workspace,
+                               e.turn_num, e.kind, e.text, e.has_intention,
+                               e.is_pivot, e.is_roadmap, e.salience,
+                               bm25(episodes_fts) AS raw_bm25
+                        FROM episodes_fts
+                        JOIN episodes e ON e.id = episodes_fts.rowid
+                        WHERE episodes_fts MATCH ?
+                          {excl_join_sql}
+                          AND e.salience >= 0.30
+                        ORDER BY raw_bm25 ASC
+                        LIMIT 20
+                        """,
+                        (" OR ".join(spread_fts_clauses), *excluded_ids),
+                    ).fetchall()
+                    for row in spread_rows:
+                        cand_by_id.setdefault(int(row["id"]), row)
+
+                if cand_by_id:
+                    cand_rows = list(cand_by_id.values())
 
                     for r in cand_rows:
                         ep_id = int(r["id"])
@@ -936,6 +984,11 @@ class AssociativeMemoryStore:
                 reverse=True,
             )
 
+            top_direct_act = max(
+                (it["activation"] for it in ranked if it["matched_direct"]),
+                default=0.0,
+            )
+
             selected: list[dict[str, Any]] = []
             used_tokens = 0
             covered_windows: list[tuple[str, int, frozenset[str]]] = []
@@ -943,16 +996,19 @@ class AssociativeMemoryStore:
             for item in ranked:
                 if len(selected) >= max_results:
                     break
+                if not item["matched_direct"] and top_direct_act >= 8.0 and item["activation"] < 0.30 * top_direct_act:
+                    continue
                 sess = item["session_id"]
                 tnum = item["turn_num"]
                 item_direct = frozenset(stem_token(t) for t in item["matched_direct"])
                 is_note = item["kind"] == "note"
 
-                # Keep adjacent turns separate ONLY if the neighbor is an explicit pivot or note;
-                # also collapse <=4-turn bursts in the same session when they cover no new direct terms!
+                # Keep adjacent turns separate when the neighbor is a pivot, note, or brings NEW direct query terms;
+                # collapse <=4-turn bursts in the same session when they cover no new direct terms!
                 if not is_note:
                     if not item["is_pivot"] and any(
-                        s == sess and abs(tnum - tn) <= 1 for (s, tn, _d) in covered_windows
+                        s == sess and abs(tnum - tn) <= 1 and (not item_direct or item_direct.issubset(prev_d))
+                        for (s, tn, prev_d) in covered_windows
                     ):
                         continue
                     if item_direct and any(
@@ -961,26 +1017,39 @@ class AssociativeMemoryStore:
                     ):
                         continue
 
-                focus_set = set(item["matched_direct"]) | set(item["matched_spread_terms"])
+                direct_focus_set = set(item["matched_direct"])
+                focus_set = direct_focus_set | set(item["matched_spread_terms"])
                 if is_note:
                     note_char_cap = min(650, max(180, (token_budget - 16) * 4))
                     excerpt = extract_salient_excerpt(
-                        item["raw_text"], focus_terms=focus_set, max_sentences=8, max_chars=note_char_cap
+                        item["raw_text"],
+                        focus_terms=focus_set,
+                        max_sentences=8,
+                        max_chars=note_char_cap,
+                        direct_terms=direct_focus_set,
                     )
                 elif item["strength"] == "vivid":
                     next_row = con.execute(
-                        "SELECT text FROM episodes WHERE session_id = ? AND turn_num = ? AND salience >= 0.35 LIMIT 1",
+                        "SELECT id, text FROM episodes WHERE session_id = ? AND turn_num = ? AND salience >= 0.35 LIMIT 1",
                         (sess, tnum + 1),
                     ).fetchone()
                     combined = item["raw_text"]
-                    if next_row and len(combined) < 240:
+                    if next_row and int(next_row["id"]) not in excluded_ids and len(combined) < 240:
                         combined = combined + " | Next turn: " + str(next_row["text"])
                     excerpt = extract_salient_excerpt(
-                        combined, focus_terms=focus_set, max_sentences=5, max_chars=380
+                        combined,
+                        focus_terms=focus_set,
+                        max_sentences=5,
+                        max_chars=380,
+                        direct_terms=direct_focus_set,
                     )
                 else:
                     excerpt = extract_salient_excerpt(
-                        item["raw_text"], focus_terms=focus_set, max_sentences=2, max_chars=210
+                        item["raw_text"],
+                        focus_terms=focus_set,
+                        max_sentences=2,
+                        max_chars=210,
+                        direct_terms=direct_focus_set,
                     )
 
                 est_tokens = max(12, len(excerpt) // 4 + 16)
@@ -988,7 +1057,11 @@ class AssociativeMemoryStore:
                     fallback_chars = 480 if is_note else 200
                     fallback_sents = 6 if is_note else 2
                     excerpt = extract_salient_excerpt(
-                        item["raw_text"], focus_terms=focus_set, max_sentences=fallback_sents, max_chars=fallback_chars
+                        item["raw_text"],
+                        focus_terms=focus_set,
+                        max_sentences=fallback_sents,
+                        max_chars=fallback_chars,
+                        direct_terms=direct_focus_set,
                     )
                     if not is_note:
                         item["strength"] = "faint"

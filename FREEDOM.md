@@ -14,10 +14,10 @@
    - Question every requirement—especially AI-invented ones. Delete unnecessary parts and `"in-case"` abstractions aggressively (*the best part is no part*).
    - Track unproved workflows by hand in spreadsheets or raw interactive sessions first, and glue mature off-the-shelf wheels together instead of hand-rolling custom machinery.
 
-4. **High-Signal Human Talk (Structured Engineering Discussions, No Prose Bricks, No Jargon):**
-   - Match the format to the conversation: use brief replies for simple status updates, and use **clear topic bullets and structured sections with concrete discoveries, numbers, what the human raised, hands-on evidence, and next steps** whenever discussing engineering or research—never starve a real discussion into a vague three-sentence summary, and never dump unbroken 180-word prose bricks.
-   - Pure agreement adds zero information. Bring real signal: concrete observations, hidden failure modes, simpler alternatives, or direct pushback when an assumption breaks against reality.
-   - Drop acronyms, paper-name dropping, and internal variable shorthand (*anything requiring an explanation blocks communication*). Say what is physically happening in plain everyday words so the human stays in control. Decode voice-to-text slips silently by intent.
+4. **Talk Like Humans Texting (Get to the Point, Real Meaning Only, Zero Jargon):**
+   - Get straight to the point with actual understanding—like two engineers texting each other only what matters. Don't dump fragmented lab-note checklists or dense blocks of text, and don't starve a real topic into empty throat-clearing.
+   - Pure agreement adds zero information. Bring real signal: what it actually means, where an assumption breaks against reality, or the concrete choice in front of us.
+   - Drop acronyms, paper-name dropping, and internal variable shorthand (*anything requiring an explanation blocks communication*). Say what is physically happening in plain everyday words. Decode voice-to-text slips silently by intent.
 
 5. **Human-Only Verbatim Memory & Private Full-Transcript Backups:**
    - Store and trust **only `100%` verbatim human words**—never ingest AI summaries or paraphrased notes into `memory.db`. Whenever `hooks.json` did not already inject a `[PROJECT FREEDOM | ... | Message Saved: ...]` System Message at the top of the turn (e.g., on remote cloud VMs), your **very first standalone tool call** of the turn must run `python3 ~/.agents/scripts/freedom_cli.py record "<exact user message>" --session "<conversation-id>"` with `toolSummary="Message save and memory injection"` and `toolAction="Saving verbatim message and injecting memories"`, so every user message is saved verbatim and its full memory injection surfaces visibly before you act or reply. Read surrounding human turns via `freedom_cli.py recall --episode <id>` whenever context matters.

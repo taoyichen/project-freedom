@@ -375,7 +375,7 @@ def record_and_recall_turn(
         "Operating reminders: "
         "(1) Move in whatever order the user steers (Hand, Code, Talk, Spreadsheet) via the shortest path; zero ceremony. "
         "(2) Do it by hand one item at a time (no lazy batching), delete 'in-case' bloat, and never be confident and wrong. "
-        "(3) Talk in plain conversational paragraphs (no brochure headers/tables, zero yes-man fluff, zero jargon or internal shorthand), trust only 100% verbatim human words, and decode voice-to-text slips by intent."
+        "(3) Keep chat replies short (1-3 short sentences per paragraph, no mega-paragraph text bricks, no brochure headers/tables, zero yes-man fluff, zero jargon or internal shorthand), trust only 100% verbatim human words, and decode voice-to-text slips by intent."
     )
 
     return {
